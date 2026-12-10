@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/valley-core",
+    "crates/valley-cli",
+    "crates/valley-video",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }

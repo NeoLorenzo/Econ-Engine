@@ -1,8 +1,5 @@
-node_modules/
-dist/
-.vite/
-coverage/
+target/
 .agent-logs/
+*.mp4
 *.local
-*.tsbuildinfo
 .DS_Store

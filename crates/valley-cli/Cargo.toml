@@ -1,0 +1,13 @@
+[package]
+name = "valley-cli"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+rayon = "1"
+valley-core = { path = "../valley-core" }
+
+[lints]
+workspace = true

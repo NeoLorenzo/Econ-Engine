@@ -1,6 +1,6 @@
 # Roadmap: civilization from strangers
 
-This is a direction document, not a specification. It records the roadmap the owner set on 2026-10-23 for the Life core, and replaces the roadmap of 2026-10-19 from step 12 on. Each step still gets its own specification, which the owner approves before it is built; a specification may change, split or merge the steps below, and this document is updated when it does. On 2026-10-29 the owner inserted skills and techniques as step 17, moving conflict and every later step down by one. On 2026-11-02 the owner took conflict out of the numbered steps until scarcity appears in the valley, moving every later step up by one (see [Deferred: conflict](#deferred-conflict)), and moved seasons and stores ahead of generations and the chief. The [simulation design rules](../SIMULATION_DESIGN_RULES.md) remain authoritative for how every step is built, and their [Life section](../SIMULATION_DESIGN_RULES.md#life-realism-and-time) holds the rules below.
+This is a direction document, not a specification. It records the roadmap the owner set on 2026-10-23 for the Life core, and replaces the roadmap of 2026-10-19 from step 12 on. Each step still gets its own short delta specification (using [docs/DELTA_SPEC_TEMPLATE.md](DELTA_SPEC_TEMPLATE.md)), which the owner approves before it is built; a specification may change, split or merge the steps below, and this document is updated when it does. On 2026-10-29 the owner inserted skills and techniques as step 17, moving conflict and every later step down by one. On 2026-11-02 the owner took conflict out of the numbered steps until scarcity appears in the valley, moving every later step up by one (see [Deferred: conflict](#deferred-conflict)), and moved seasons and stores ahead of generations and the chief. The [simulation principles](PRINCIPLES.md) remain authoritative for how every step is built, alongside the deterministic checks in `valley-core`.
 
 ## Goal
 
@@ -19,12 +19,12 @@ The previous roadmap's goal was a realistic life, built world first, with civili
 
 ## Time
 
-- **One clock.** Time is counted in minutes from the start of the run. Every event, record and position has a minute. There is no second time system and no second rule set: the slowest playback and the fastest are the same simulation, differing only in how many minutes advance per frame.
+- **One clock.** Time is counted in minutes from the start of the run. Every event, record and position has a minute. There is no second time system and no second rule set: slow playback and fast runs are the same simulation, differing only in how many minutes advance per rendered video frame.
 - **Nothing runs every minute.** The engine keeps a queue of wake-ups ordered by minute, then phase, then person id. A person is woken only when their task ends, a body threshold arrives (computed once when the task starts, since needs fall at a known rate during a known task), something enters their perception (a mover entering a chunk wakes the people watching it), or someone addresses them. Between wake-ups a person has a task, a route and a start minute, from which their position and body at any minute follow. Nobody is stepped.
-- **Each system declares its cadence.** Plant and fish stocks and relationship decay update daily; weather, when it exists, hourly or daily; bodies lazily. Conservation is checked at every event that moves a quantity; the full invariant set runs once a day.
+- **Each system declares its cadence.** Plant and fish stocks and relationship decay update daily; weather, when it exists, hourly or daily; bodies lazily. Conservation is checked at every event that moves a quantity; the full structural and conservation invariant set runs on schedule.
 - **Days per year is a run setting**, from 8 to 365. Every duration is classified once as **day-anchored**, fixed in hours and minutes (sleep, meals, thirst, walking, a day's work, firewood for a night, meat spoiling), or **year-anchored**, a fraction of the year (seasons, pregnancy, childhood, ageing, plant and tree growth, herd breeding, skill mastery), never below one day. Anything measured per year is divided by the setting. Each specification lists what turns strange at short years so that it is a known choice.
-- **Speed is a pattern, not a benchmark.** A few hundred people run a year in about a second and a thousand in a few seconds, in plain TypeScript with typed-array state. Rust or WebAssembly is a later optimisation of the hot loop if profiling asks for it, never a plan.
-- **The observer only interpolates between real states.** At any playback speed it asks the engine for positions at the displayed minute and interpolates walks along recorded routes; above a threshold speed it stops drawing individuals and shows the map state. The states are task records, not per-minute snapshots.
+- **Native Rust & headless video.** `crates/valley-core` is the pure, deterministic, integer-only simulation engine (`#![forbid(unsafe_code)]`); `crates/valley-cli` drives native multi-core runs and `rayon` parameter sweeps; `crates/valley-video` renders headless RGBA frames directly into `ffmpeg` to produce `.mp4` videos. There is no browser or TypeScript runtime.
+- **The observer only interpolates between real states.** For any rendered video frame or CLI telemetry slice, `valley-video` reads positions at the displayed minute and interpolates walks along recorded routes; at fast video compression it switches cleanly to map-level stock, group and hut summaries. The states are task records, not per-minute snapshots.
 
 ## Setting
 
@@ -32,7 +32,7 @@ The landscape, species and climate stay those of Mesolithic northern Europe, as 
 
 ## The steps
 
-Life 11 is the starting point. Steps 0 to 9 are recorded in the [merge document](MERGE.md#the-ladder), 10 and 11 in the changelog and the lab notes, and all of them in git history. The order was social first, but on 2026-11-02 the owner found that nothing in the valley was scarce: there was nothing to fight over, organise or lead. Scarcity now comes first. Seasons and stores make food run short in the lean months and in failed years; generations add mouths. The chief is the first milestone after them because it proves the social machinery, since influence concentrating in someone without a line of code saying "leader" means bodies, personality, relationships and skill are working together; violence joins them when conflict returns. Property comes later, because hierarchy is what will seize stores and fields. Milestones are in bold.
+Life 11 is the starting point. Steps 0 to 19 were built in the archived TypeScript era (`archive/ts-browser-life19`) and are being ported cleanly into `crates/valley-core` before Step 20 begins. The order was social first, but on 2026-11-02 the owner found that nothing in the valley was scarce: there was nothing to fight over, organise or lead. Scarcity now comes first. Seasons and stores make food run short in the lean months and in failed years; generations add mouths. The chief is the first milestone after them because it proves the social machinery, since influence concentrating in someone without a line of code saying "leader" means bodies, personality, relationships and skill are working together; violence joins them when conflict returns. Property comes later, because hierarchy is what will seize stores and fields. Milestones are in bold.
 
 | Step | Adds | Checked against |
 | --- | --- | --- |
@@ -76,20 +76,20 @@ Life 9's questions for later, on whether axe making concentrates with practice o
 
 ## Run settings
 
-A small set of values anyone can change at the start of a run, shown on the Life page before the first minute. The rest of the configuration stays in code as defaults.
+A small set of values configured at the start of a run (via `valley-cli` flags or `ValleyConfig`). The rest of the configuration stays in `crates/valley-core/src/config.rs` with explicit `Anchor::Day` / `Anchor::Year` declarations and validated bounds.
 
 - Seed.
 - Days per year, 8 to 365.
 - World size, in kilometres across.
 - Founders: how many strangers are dropped, and whether they land scattered or together.
 
-Playback speed is a control, not a setting, from one minute a second upward. Validation rejects anything outside range. Every setting is part of the run's fingerprint, so two runs with the same settings and seed match bit for bit.
+Validation rejects anything outside range. Every setting is part of the run's fingerprint, so two runs with the same settings and seed match bit for bit.
 
-The observer owns the labels. Group, chief, village and border are measurements the observer makes from state and shows; none is a word in the engine. The engine stays honest, and a label can change without touching a fingerprint.
+The observer (`valley-video` and `valley-cli` reporters) owns the macro labels. Group, chief, village and border are measurements the observer makes from state and renders into `.mp4` videos or reports; none is a word in `valley-core` (enforced by `tests/architecture_rules.rs`).
 
 ## Open decisions
 
-- **The default year.** Step 12 proposes 90 days. The trade is between history that runs quickly and seasons long enough to feel like seasons; 60 to 120 is the range to choose within.
+- **The default year.** Step 12 sets 90 days. The trade is between history that runs quickly and seasons long enough to feel like seasons; 60 to 120 is the range to choose within.
 - **How plants are represented at scale.** Step 12 replaces individual plants with one stock per thicket or stand. When woodland matters, the recommendation stands: keep stands individual where people use them and count them per cell elsewhere.
 - **Generations and run length.** Runs now span generations by design. Whether the engine ever aggregates households for populations in the tens of thousands is left until a run reaches them.
-- **The art.** Which of Life Engine's low-poly models are converted to glTF for the observer, as the merge document left open.
+- **Video presentation.** How terrain contours, trails, stores, huts, and emergent social labels are styled in `valley-video`'s `ffmpeg` `.mp4` pipeline.

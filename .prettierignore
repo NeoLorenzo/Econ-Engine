@@ -1,7 +1,0 @@
-dist
-coverage
-.agent-logs
-package-lock.json
-public
-*.md
-.claude
