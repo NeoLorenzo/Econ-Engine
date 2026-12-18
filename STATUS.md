@@ -1,4 +1,4 @@
-# Status: Native Rust Migration (Phase 1 + Stage A Complete)
+# Status: Native Rust Migration (Phase 1 + Stages A–B Complete)
 
 ## Phase 1 Summary
 
@@ -40,11 +40,11 @@ Port Life 19 bottom-up in strict dependency order, keeping `cargo fmt --check`, 
 - [x] `clock.ts` -> `clock.rs`: deterministic `WakeQueue` min-heap with lazy cancellation and compaction, ordered by `(minute, phase, id, kind, walker_id, chunk, route_id, walk_start_minute)`.
 - [x] `config.ts` -> expanded `config.rs`: full Life 19 terrain/landform, hydrology, places, body/personality correlations (`integer_cholesky`), skills, axe techniques, Siler `DEFAULT_DEATH_PER_MILLION_BY_AGE`, `ValleyConfig::flat_land()`, and full cross-field `ValleyConfig::validate()`.
 
-### Stage B — World Generation (Terrain, Hydrology, Mesh & Places)
-5. `terrain.ts` -> `terrain.rs`: moraine/drumlin/kame/hummock/kettle/tunnel-valley lattice & ground types (`Grass`, `Dirt`, `Stone`).
-6. `water.ts` + `banks.ts` + `fish.ts` -> `water.rs`, `banks.rs`, `fish.rs`: Priority-Flood drainage, lakes/reaches, continuous shoreline clipping, fish capacity/growth.
-7. `mesh.ts` -> `mesh.rs`: constrained Delaunay triangulation over integer `Cm` coordinates (evaluate `spade` / pure integer CDT port), chunks, walkable regions.
-8. `places.ts` + `layout.ts` -> `places.rs`, `layout.rs`: thickets/stands/outcrops placement, seasonal crops, founder scattered/grouped starts, `create_valley`.
+### Stage B — World Generation (Terrain, Hydrology, Mesh & Places) (Complete on `port-life19-stage-b`)
+- [x] `terrain.ts` -> `terrain.rs`: moraine/drumlin/kame/hummock/kettle/tunnel-valley lattice, integer smoothstep/linear value noise, ground types (`Grass`, `Dirt`, `Stone`), `height_at`, `slope_at`, `terrain_percent_of`.
+- [x] `water.ts` + `banks.ts` + `fish.ts` -> `water.rs`, `banks.rs`, `fish.rs`: Priority-Flood drainage with deterministic integer `CellHeap`, lakes/reaches, exact integer continuous shoreline clipping and point/segment/circle water queries, `i128` fish capacity/logistic growth, and structural violation checks.
+- [x] `mesh.ts` -> `mesh.rs`: pure-integer zero-dependency constrained Delaunay triangulation (`i128` `orient2d`/`incircle`, bounding-square bootstrap, Morton insertion order, Sloan edge flipping with Delaunay restoration), Douglas-Peucker shoreline simplification, quadtree relief refinement, chunk/bucket CSR indices, walkable regions, static `ChunkLinks`/nav helpers, and `mesh_violations`.
+- [x] `places.ts` + `layout.ts` -> `places.rs`, `layout.rs`: thickets/stands/outcrops placement, seasonal crops and midnight regrowth (`PlaceStocks`/`regrow_places`), founder scattered/grouped starts, birth-minute draws, spatial queries, and `generate_layout` world layout builder (`create_valley` remains in Stage F `engine.rs`).
 
 ### Stage C — Bodies, Nature & Lazy Integration
 9. `growth.ts` + `nature.ts` -> `growth.rs`, `nature.rs`: bounded integer normals, integer Cholesky correlations, age growth/metabolism/walk/work curves.
