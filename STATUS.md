@@ -1,4 +1,4 @@
-# Status: Native Rust Foundation (Phase 1 Complete)
+# Status: Native Rust Migration (Phase 1 + Stage A Complete)
 
 ## Phase 1 Summary
 
@@ -34,11 +34,11 @@ Econ-Engine (Life) has moved off TypeScript/browser onto a native Windows Rust w
 
 Port Life 19 bottom-up in strict dependency order, keeping `cargo fmt --check`, `cargo clippy`, `cargo test`, and all `architecture_rules` green after every batch. Do **not** port `replay.ts` — extend `invariants.rs` conservation accounts instead.
 
-### Stage A — Math, Calendar, Clock & Configuration
-1. `geometry.ts` -> `geometry.rs`: integer `isqrt`, squared distance, segment checks (`i64`/`i128` overflow-safe).
-2. `calendar.ts` -> `calendar.rs`: `day_of`, `arrival_day`, `year_of`, `day_of_year`, `season_of`, `window_days`, `daily_share`.
-3. `clock.ts` -> `clock.rs`: deterministic `WakeQueue` min-heap ordered by `(minute, phase, person_id, kind)`.
-4. `config.ts` -> expand `config.rs`: remaining terrain/landform, body correlation, skill, axe technique, and Siler `death_per_million_by_age` tables + full `ValleyConfig::validate()`.
+### Stage A — Math, Calendar, Clock & Configuration (Complete on `port-life19-stage-a`)
+- [x] `geometry.ts` -> `geometry.rs`: integer `isqrt`, squared distance, `distance`/`distance_up`, `walk_seconds`, `step_towards`, square-spiral `ring_of`/`ring_offset`.
+- [x] `calendar.ts` -> `calendar.rs`: `day_of`, `minute_of_day`, `is_daylight`, `arrival_day`, `year_of`, `day_of_year`, `season_of`, `window_days`, `days_to_window`, `last_window_start_minute`, `daily_share`, `years_to_days`, `milli_years_to_days`.
+- [x] `clock.ts` -> `clock.rs`: deterministic `WakeQueue` min-heap with lazy cancellation and compaction, ordered by `(minute, phase, id, kind, walker_id, chunk, route_id, walk_start_minute)`.
+- [x] `config.ts` -> expanded `config.rs`: full Life 19 terrain/landform, hydrology, places, body/personality correlations (`integer_cholesky`), skills, axe techniques, Siler `DEFAULT_DEATH_PER_MILLION_BY_AGE`, `ValleyConfig::flat_land()`, and full cross-field `ValleyConfig::validate()`.
 
 ### Stage B — World Generation (Terrain, Hydrology, Mesh & Places)
 5. `terrain.ts` -> `terrain.rs`: moraine/drumlin/kame/hummock/kettle/tunnel-valley lattice & ground types (`Grass`, `Dirt`, `Stone`).
