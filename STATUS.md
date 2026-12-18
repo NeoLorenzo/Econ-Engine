@@ -1,0 +1,69 @@
+# Status: Native Rust Foundation (Phase 1 Complete)
+
+## Phase 1 Summary
+
+Econ-Engine (Life) has moved off TypeScript/browser onto a native Windows Rust workspace (`stable-x86_64-pc-windows-msvc`). The entire TypeScript engine, browser UI, and frozen MVP9 reference remain preserved at git tag `archive/ts-browser-life19`.
+
+### Workspace Crates
+
+- **`crates/valley-core`** — pure, deterministic, integer-only simulation foundation (`#![forbid(unsafe_code)]`):
+  - `units.rs`: zero-cost `#[repr(transparent)]` integer newtypes (`Cm`, `Kcal`, `Ml`, `Kg`, `Minute`, `Seconds`, `PerMille`, `PointCm`).
+  - `rng.rs`: exact bit-for-bit port of `archive/ts-browser-life19:src/sim/rng.ts` (`xorshift32`, `mix_seed`, `seeded_shuffle`) and all 13 named Life 19 substreams from `layout.ts`, verified against TypeScript output vectors.
+  - `config.rs`: declarative `TIMING_SPECS` schema where every timing/rate setting declares `Anchor::Day` or `Anchor::Year` plus `(min, max, default)`, verified across `days_per_year = 8, 90, 365`.
+  - `view.rs`: read-only `&LocalView` boundary enforcing Principle #2 (decision functions never accept `&ValleyState`).
+  - `invariants.rs`: fast O(entities) structural & conservation accounting framework (`EnergyAccount`, `WaterAccount`, `StockAccount`, bounds, monotonic clock) without a duplicate behavioural replay engine.
+- **`crates/valley-cli`** — native CLI (`run`, `bench`, `sweep` using `rayon` across CPU cores with order-independent ascending-seed output).
+- **`crates/valley-video`** — headless `tiny-skia` RGBA renderer piping raw frames directly to `ffmpeg` (`libx264` / `yuv420p`) to write `.mp4` video (`valley-video smoke`).
+
+### Deterministic Rules Enforced by Code
+
+| Rule | Enforced By |
+| --- | --- |
+| No `unsafe` anywhere in workspace | `[workspace.lints.rust] unsafe_code = "forbid"` + `#![forbid(unsafe_code)]` |
+| No floating-point arithmetic in `valley-core` | `#![deny(clippy::float_arithmetic)]` + token scan for `f32`/`f64` |
+| No wall-clock time, OS RNG, or randomized hash iteration in `valley-core` | `crates/valley-core/clippy.toml` (`SystemTime`, `Instant`, `Duration`, `HashMap`, `HashSet`, `thread_rng`, `ThreadRng`, `OsRng`, `sleep`, `env::var`) |
+| No macro labels (`chief`, `leader`, `village`, `border`) in `valley-core/src` | `crates/valley-core/tests/architecture_rules.rs` Rust token & word-split audit |
+| No `std::fs`/`net`/`process`/`env` I/O in `valley-core/src` | `crates/valley-core/tests/architecture_rules.rs` |
+| Agents read `&LocalView`, never `&ValleyState` | Private fields on `LocalView` + signature check in `architecture_rules.rs` |
+| Every timing/rate declares `Anchor::Day` or `Anchor::Year` and scales `>= 1` day | `TIMING_SPECS` tests across `days_per_year = 8, 90, 365` |
+| No direct commits on `main`; no AI attribution trailers | `.githooks/pre-commit` and `.githooks/commit-msg` (`core.hooksPath = .githooks`) |
+
+---
+
+## Session 2 Porting Plan (`archive/ts-browser-life19:src/valley/` -> `crates/valley-core`)
+
+Port Life 19 bottom-up in strict dependency order, keeping `cargo fmt --check`, `cargo clippy`, `cargo test`, and all `architecture_rules` green after every batch. Do **not** port `replay.ts` — extend `invariants.rs` conservation accounts instead.
+
+### Stage A — Math, Calendar, Clock & Configuration
+1. `geometry.ts` -> `geometry.rs`: integer `isqrt`, squared distance, segment checks (`i64`/`i128` overflow-safe).
+2. `calendar.ts` -> `calendar.rs`: `day_of`, `arrival_day`, `year_of`, `day_of_year`, `season_of`, `window_days`, `daily_share`.
+3. `clock.ts` -> `clock.rs`: deterministic `WakeQueue` min-heap ordered by `(minute, phase, person_id, kind)`.
+4. `config.ts` -> expand `config.rs`: remaining terrain/landform, body correlation, skill, axe technique, and Siler `death_per_million_by_age` tables + full `ValleyConfig::validate()`.
+
+### Stage B — World Generation (Terrain, Hydrology, Mesh & Places)
+5. `terrain.ts` -> `terrain.rs`: moraine/drumlin/kame/hummock/kettle/tunnel-valley lattice & ground types (`Grass`, `Dirt`, `Stone`).
+6. `water.ts` + `banks.ts` + `fish.ts` -> `water.rs`, `banks.rs`, `fish.rs`: Priority-Flood drainage, lakes/reaches, continuous shoreline clipping, fish capacity/growth.
+7. `mesh.ts` -> `mesh.rs`: constrained Delaunay triangulation over integer `Cm` coordinates (evaluate `spade` / pure integer CDT port), chunks, walkable regions.
+8. `places.ts` + `layout.ts` -> `places.rs`, `layout.rs`: thickets/stands/outcrops placement, seasonal crops, founder scattered/grouped starts, `create_valley`.
+
+### Stage C — Bodies, Nature & Lazy Integration
+9. `growth.ts` + `nature.ts` -> `growth.rs`, `nature.rs`: bounded integer normals, integer Cholesky correlations, age growth/metabolism/walk/work curves.
+10. `body.ts` + `tasks.ts` -> `body.rs`, `tasks.rs`: closed-form `energy_at`, `water_at`, `first_threshold_minute`, route `position_at`.
+
+### Stage D — Spatial Knowledge, Pathfinding & Ways
+11. `perception.ts` + `bankSearch.ts` -> `perception.rs`, `bank_search.rs`: triangle knowledge bitset, chunk pieces, resurvey rule.
+12. `routes.ts` + `ways.ts` -> `routes.rs`, `ways.rs`: triangle-corridor A*, funnel path smoothing, slope segments, LRU `Ways` cache.
+
+### Stage E — Survival Economy, Tools, Shelter & Social Structure
+13. `food.ts` + `stores.ts` -> `food.rs`, `stores.rs`: FIFO `FoodLot` spoilage, family nut store targets.
+14. `skills.ts` + `axes.ts` -> `skills.rs`, `axes.rs`: second-resolution experience, power-law skill curve, axe attempts/invention/valuation.
+15. `huts.ts` + `fire.ts` + `work.ts` -> `huts.rs`, `fire.rs`, `work.rs`: hut logs/weathering, campfires, warmth sleep costs.
+16. `ties.ts` + `trade.ts` + `social.ts` -> `ties.rs`, `trade.rs`, `social.rs`: LRU ties, gifts/refusals, bilateral barter, hearth/group formation & dissolution.
+
+### Stage F — Generations, Decisions & Engine Loop
+17. `kin.ts` + `nursing.ts` + `lifecycle.ts` -> `kin.rs`, `nursing.rs`, `lifecycle.rs`: relatedness, carrying/nursing, Siler mortality, pairing, conception, birth.
+18. `forager.ts` + `wake.ts` + `world.ts` + `engine.ts` -> `forager.rs`, `wake.rs`, `world.rs`, `engine.rs`: complete `&LocalView` priority rules, wake-up settlement, daily/hourly world ticks, `step_valley` / `advance_valley` / `run_valley`.
+
+### Stage G — Parity Verification & Native Video Observer
+19. Port `fingerprintRuns.ts` scenarios into integration tests comparing RNG/trajectory behavior and conservation invariants across all canonical seeds & `days_per_year` settings.
+20. Wire `valley-cli` `run` / `sweep` to `valley-core::engine`, and wire `valley-video` to render real `ValleyState` snapshots (terrain, water, huts, trails, walkers, seasonal map overlay) directly to `.mp4` via `ffmpeg`.

@@ -1,0 +1,20 @@
+disallowed-types = [
+    { path = "std::time::SystemTime", reason = "valley-core uses the discrete integer Minute clock only; wall-clock time breaks determinism" },
+    { path = "std::time::Instant", reason = "valley-core uses the discrete integer Minute clock only; wall-clock time breaks determinism" },
+    { path = "std::time::Duration", reason = "use explicit Minute or Seconds newtypes instead of std::time::Duration" },
+    { path = "std::collections::HashMap", reason = "HashMap uses randomized hashing; use BTreeMap or dense indexed Vec for deterministic iteration" },
+    { path = "std::collections::HashSet", reason = "HashSet uses randomized hashing; use BTreeSet or indexed bitsets for deterministic iteration" },
+    { path = "rand::rngs::ThreadRng", reason = "all randomness must flow through valley_core::rng named deterministic streams" },
+    { path = "rand::rngs::OsRng", reason = "all randomness must flow through valley_core::rng named deterministic streams" },
+]
+
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "wall-clock time breaks determinism" },
+    { path = "std::time::Instant::now", reason = "wall-clock time breaks determinism" },
+    { path = "rand::thread_rng", reason = "use valley_core::rng named deterministic streams" },
+    { path = "rand::rng", reason = "use valley_core::rng named deterministic streams" },
+    { path = "rand::random", reason = "use valley_core::rng named deterministic streams" },
+    { path = "std::thread::sleep", reason = "simulation engine must never sleep" },
+    { path = "std::env::var", reason = "simulation engine must not depend on process environment" },
+    { path = "std::env::var_os", reason = "simulation engine must not depend on process environment" },
+]

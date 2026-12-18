@@ -1,0 +1,8 @@
+#!/usr/bin/env sh
+set -eu
+
+msg_file="$1"
+if grep -Eiq '(^[[:space:]]*co-authored-by:|generated[[:space:]]+with\b)' "$msg_file"; then
+  echo "ERROR: Commit message contains forbidden AI attribution ('Co-Authored-By:' or 'Generated with')." >&2
+  exit 1
+fi

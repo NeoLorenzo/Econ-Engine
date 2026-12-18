@@ -1,0 +1,10 @@
+[package]
+name = "valley-core"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
