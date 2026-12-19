@@ -1,4 +1,4 @@
-# Status: Native Rust Migration (Phase 1 + Stages A–D Complete)
+# Status: Native Rust Migration (Phase 1 + Stages A–E Complete)
 
 ## Phase 1 Summary
 
@@ -54,11 +54,11 @@ Port Life 19 bottom-up in strict dependency order, keeping `cargo fmt --check`, 
 - [x] `perception.ts` + `bankSearch.ts` -> `perception.rs`, `bank_search.rs`: triangle knowledge bitset (`Knowledge` with `Arc` copy-on-write on `PersonMemory`), chunk completion flags, survey/resurvey rule (`survey_due`/`survey_violation`), `PeopleIndex`/`locate_people`/`reindex_people`, exact integer `chunks_of_route` and `schedule_arrivals`, copy-on-write `BankMemorySet` with incremental `known_bodies`, KD-tree `BankIndex`, branch-and-bound `nearest_banks` with `BankQueryCache`, and 32x32 `BodyGrid` distance/minute bounds.
 - [x] `routes.ts` + `ways.ts` -> `routes.rs`, `ways.rs`: `NavMap` (`build_nav`/`nav_from_layout`, shore half-edge `access_banks`), pure-integer half-cm A* corridor search (`corridor_of`/`piece_chain` with admissible/consistent `CellHeap` scaling), exact rational segment distance comparisons (`mul_u128_wide`), Mononen `funnel` smoothing, clamped integer `cut_path`, slope-weighted timing/energy (`WalkEnergyRates`), `Route::to_body_route`/`Route::to_route_path`/`position_along`/`position_along_units` integration with `body.rs` and `tasks.rs`, incremental `Components`/`Pieces`/`KnowledgeCache` carry-forward, `nearest_frontier`, LRU `WayMemory` (`find_walk`/`remember_walk`/recheck rule), and `way_violations` checker.
 
-### Stage E — Survival Economy, Tools, Shelter & Social Structure
-13. `food.ts` + `stores.ts` -> `food.rs`, `stores.rs`: FIFO `FoodLot` spoilage, family nut store targets.
-14. `skills.ts` + `axes.ts` -> `skills.rs`, `axes.rs`: second-resolution experience, power-law skill curve, axe attempts/invention/valuation.
-15. `huts.ts` + `fire.ts` + `work.ts` -> `huts.rs`, `fire.rs`, `work.rs`: hut logs/weathering, campfires, warmth sleep costs.
-16. `ties.ts` + `trade.ts` + `social.ts` -> `ties.rs`, `trade.rs`, `social.rs`: LRU ties, gifts/refusals, bilateral barter, hearth/group formation & dissolution.
+### Stage E — Survival Economy, Tools, Shelter & Social Structure (Complete on `port-life19-stage-e`)
+- [x] `food.ts` + `stores.ts` -> `food.rs`, `stores.rs`: FIFO `FoodLot` spoilage/consumption/mass accounting (reusing `tasks::food_kg` and `places::thicket_capacity`), per-source eaten counters, family seasonal nut store targets, and `put_into_store`/`take_from_store`/`spoil_store`/`store_days`/`last_midnight`.
+- [x] `skills.ts` + `axes.ts` -> `skills.rs`, `axes.rs`: second-resolution experience with fading/gain remainders, power-law skill curve, transfer learning, openness-scaled invention on `StreamKind::Invent`, practice budgets, `skill_violations`/`skill_config_errors` (reusing `layout::Talents`), plus axe making/attempts/quality draws (`StreamKind::Attempt`/`StreamKind::Axe`), dismantling, first-learn, tree felling/crown wood/regrowth recording, wear, valuation, `plan_hut`, and bilateral axe promises/sales with `IdeaSource::FromAnAxe`.
+- [x] `huts.ts` + `fire.ts` + `work.ts` -> `huts.rs`, `fire.rs`, `work.rs`: hut log laying, abandonment on hearth move, parental shelter inheritance, staggered midnight weathering, shared group campfires (`burn_fires`/`feed_fire`/`night_hours_left`/`feed_amount`), personal fire tending (`tend_fire`), and warmth/sleep costs (reusing `tasks::{Warmth, sleep_cost_of}` and `trade::{night_hours, wood_matters, wood_target}`).
+- [x] `ties.ts` + `trade.ts` + `social.ts` -> `ties.rs`, `trade.rs`, `social.rs`: deterministic `BTreeMap` ties evicted by least familiarity (lowest ID on ties) with signed fading remainders, standing time together, goodwill/kin-weighted gifts and refusals, daily ask limits, mutual pairing, `tie_violations`, bilateral wood-for-food barter and quotes (`swap`/`pair_terms`/`trade_partners`), and hearth rings (`geometry::ring_offset`), group formation, joining, and dissolution returning fire wood to a sole survivor.
 
 ### Stage F — Generations, Decisions & Engine Loop
 17. `kin.ts` + `nursing.ts` + `lifecycle.ts` -> `kin.rs`, `nursing.rs`, `lifecycle.rs`: relatedness, carrying/nursing, Siler mortality, pairing, conception, birth.
