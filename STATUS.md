@@ -14,6 +14,7 @@ Econ-Engine (Life) has moved off TypeScript/browser onto a native Windows Rust w
   - `invariants.rs`: fast O(entities) structural & conservation accounting framework (`EnergyAccount`, `WaterAccount`, `StockAccount`, bounds, monotonic clock) without a duplicate behavioural replay engine.
 - **`crates/valley-cli`** — native CLI (`run`, `bench`, `sweep` using `rayon` across CPU cores with order-independent ascending-seed output).
 - **`crates/valley-video`** — headless `tiny-skia` RGBA renderer piping raw frames directly to `ffmpeg` (`libx264` / `yuv420p`) to write `.mp4` video (`valley-video smoke`).
+- **`crates/valley-app`** — native 3D live desktop viewer (`eframe` / `egui` + `egui_plot` + `wgpu`, `#![forbid(unsafe_code)]`, zero browser/WebView/Electron), running `valley-core` on a dedicated background OS thread via `ValleyWorkspace` + `advance_valley_with_cache`.
 
 ### Deterministic Rules Enforced by Code
 
@@ -114,3 +115,14 @@ Pre-cleanup 90-day profile (`sim=17.89s` with `prof.rs` overhead; `16.00s` witho
 - `FG_FISH` (`2.98s`, 55.4k calls), `FUNNEL_CUT` (`2.20s`, 141.9k calls: `SEG_LOOP` `0.95s`, `FUNNEL_ONLY` `0.64s`, `CUT_PATH_ONLY` `0.58s`), `OBSERVE_AT` (`1.82s`), `FG_GRID` (`1.78s`), `CORRIDOR_OF` (`0.91s`), `NEAREST_BANKS` (`0.88s`), `PIECE_CHAIN` (`0.75s`), `WATER_GOAL` (`0.53s`), `FG_FLOOR` (`0.50s`), `ARRIVAL` (`0.46s`), `LOCATE_PEOPLE` (`0.43s`), `FG_REACH` (`0.41s`), `LOCAL_VIEW_OF` (`0.39s`).
 - Memory breakdown (end of day 90): `ws_comp=26.4 MB`, `ws_pieces=21.7 MB`, `nav_mesh=11.3 MB`, `nav_banks=9.0 MB`, `ws_search=5.9 MB`, `layout_idx=4.5 MB`, `ways=2.8 MB`, `routes_vec=0.0 MB` (remaining `~65 MB` is allocator/runtime pages and small caches).
 - Reaching `< 50 ms/day` (`< 4.5s` for 90 days) requires higher-level caching/algorithmic changes across `FG_FISH`, `FUNNEL_CUT` (e.g., caching cut segment geometry on `Way`), `FG_GRID`, `PLAN_CORRIDOR`, and `OBSERVE_AT`; lowering the `sweep` peak from `3.71 GB` requires trimming or dropping transient `shore`/terrain buffers earlier inside `create_valley` or capping concurrent `init` phases.
+
+---
+
+### Native 3D Live Desktop Viewer (`valley-app-3d`)
+
+Added `crates/valley-app` (`valley-app.exe`), branched from `perf-stage-h-hotloop` (`530ccb5`) with **zero modifications to `crates/valley-core`**:
+
+- **Background sim thread (`sim_thread.rs`):** owns `ValleyState` + `ValleyWorkspace` (`advance_valley_with_cache`, `record_events = true`), communicating with the GPU UI thread via `SimCommand` / `SimMessage` channels, with area-scaled `runSettings.ts` landform/place counts for `world_km != 4` and smooth fractional route interpolation at sub-day speeds (`< 1 day/s`) vs clean map markers at fast speeds (`>= 1 day/s`).
+- **Custom `wgpu` 3D renderer (`renderer.rs`, `geometry.rs`, `valley.wgsl`, `season.rs`, `camera.rs`):** offscreen 4× MSAA + `Depth32Float` viewport pass rendered through `egui_wgpu::CallbackTrait`; exact constrained Delaunay `GroundMesh` triangles with flat-shaded normals, glossy animated lake/river water, 52° N solar path (`sun_at`) + seasonal sky/grass/deciduous foliage (`BILBERRY`, `HAZEL`, `BIRCH`) + evergreen pines, dynamic GPU-instanced resource places, glowing flickering campfires with local point lights, nut store heaps scaled by kcal^(1/3), log-by-log huts, height/weight/group-colored low-poly figures with carried babies, 3D route/remembered-way/top-5-tie line overlays, orbit/pan/zoom/follow camera, screen-space picking, and interactive minimap.
+- **Observer UI (`ui.rs`, `metrics.rs`):** warm sandstone daylight theme matching `valley-video`, two-row playback/telemetry bar (`New Run` modal, Space/`.`/`R`/`F`/WASD/QE shortcuts, 8 speed presets up to `Max`), collapsible Person Inspector (needs/stores bars, body/Big Five, family, skills/axe techniques, clickable social ties), and 4-tab `egui_plot` Analytics panel (Macroeconomy: store Gini, barter swaps & axe sales, buffer days, camp HHI/top share; Food & Survival; People & Demographics; interactive Skill Triangle & Relationship Circle Graph).
+- **Verified on NVIDIA GeForce RTX 4070 Laptop GPU:** `--screenshot` captures verified visually at `160–166 FPS` (`4.3–4.6 sim-days/s`), including day-31 Autumn wide valley + Macroeconomy plots and zoomed-in active camp close-up with Person Inspector.

@@ -4,6 +4,7 @@ members = [
     "crates/valley-core",
     "crates/valley-cli",
     "crates/valley-video",
+    "crates/valley-app",
 ]
 
 [workspace.package]

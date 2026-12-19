@@ -7,10 +7,23 @@ A deterministic, integer-only agent-based simulation engine in native Rust. Stra
 - `crates/valley-core` — pure, deterministic, integer-only simulation core (`#![forbid(unsafe_code)]`, zero floats, zero wall-clock or OS randomness, `&LocalView` agent boundary).
 - `crates/valley-cli` — native CLI (`run`, `bench`, `sweep` with `rayon` across CPU cores).
 - `crates/valley-video` — headless `tiny-skia` RGBA renderer piping frames directly to `ffmpeg` (`libx264` / `yuv420p`) for `.mp4` output.
+- `crates/valley-app` — native Windows 3D live desktop viewer (`eframe` / `egui` + `egui_plot` + `wgpu`, zero browser / WebView / Electron).
 
 ## Running Locally
 
 Requires Rust (`stable`) and `ffmpeg` on `PATH` for `.mp4` rendering. Always use `--release` for benchmarks, sweeps, and full-length video renders.
+
+### Live 3D Desktop Viewer (`valley-app`)
+
+Launches directly into the canonical Life 19 run (`seed 20260813`, 40 founders, 4 km, 90 d/yr) on your GPU via `wgpu` with 4× MSAA, `Depth32Float`, 52° N seasonal sun & foliage, instanced places/huts/campfires/nut stores/people, smooth sub-day route interpolation, person inspector, interactive minimap, and 4-tab `egui_plot` macroeconomy/survival/demographics/social analytics:
+
+```bash
+cargo run --release -p valley-app
+```
+
+Optional CLI flags: `--seed`, `--days-per-year`, `--world-km`, `--founders`, `--scattered`, `--width`, `--height`, and headless capture verification (`--screenshot out.png --sim-days 30 --hour 12 --open-panel macro|person`).
+
+Controls: `Space` play/pause · `.` step +1 min · `LMB drag` / `WASD` / Arrows pan · `RMB drag` / `Q`/`E` orbit · scroll zoom · click person to inspect/follow · `F` lock camera · `R` reset camera.
 
 ### Single simulation (`valley-cli run`)
 
