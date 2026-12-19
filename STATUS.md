@@ -1,4 +1,4 @@
-# Status: Native Rust Migration (Phase 1 + Stages A–B Complete)
+# Status: Native Rust Migration (Phase 1 + Stages A–C Complete)
 
 ## Phase 1 Summary
 
@@ -46,9 +46,9 @@ Port Life 19 bottom-up in strict dependency order, keeping `cargo fmt --check`, 
 - [x] `mesh.ts` -> `mesh.rs`: pure-integer zero-dependency constrained Delaunay triangulation (`i128` `orient2d`/`incircle`, bounding-square bootstrap, Morton insertion order, Sloan edge flipping with Delaunay restoration), Douglas-Peucker shoreline simplification, quadtree relief refinement, chunk/bucket CSR indices, walkable regions, static `ChunkLinks`/nav helpers, and `mesh_violations`.
 - [x] `places.ts` + `layout.ts` -> `places.rs`, `layout.rs`: thickets/stands/outcrops placement, seasonal crops and midnight regrowth (`PlaceStocks`/`regrow_places`), founder scattered/grouped starts, birth-minute draws, spatial queries, and `generate_layout` world layout builder (`create_valley` remains in Stage F `engine.rs`).
 
-### Stage C — Bodies, Nature & Lazy Integration
-9. `growth.ts` + `nature.ts` -> `growth.rs`, `nature.rs`: bounded integer normals, integer Cholesky correlations, age growth/metabolism/walk/work curves.
-10. `body.ts` + `tasks.ts` -> `body.rs`, `tasks.rs`: closed-form `energy_at`, `water_at`, `first_threshold_minute`, route `position_at`.
+### Stage C — Bodies, Nature & Lazy Integration (Complete on `port-life19-stage-c`)
+- [x] `growth.ts` + `nature.ts` -> `growth.rs`, `nature.rs`: age growth/metabolism/walk/work/range/mortality curves (`age_milli`, `age_years`, `at_age_pm`, `at_age_cm`, `range_at`, `age_factors`, `growing`, `day_need`, `death_hazard`), bounded integer normals (`NatureDraws`), integer Cholesky correlations reusing `config::integer_cholesky_matrix`, `derive_nature`, `draw_nature`, `person_config`, `nature_violations`, `nature_config_errors`, and `i128` `founder_metrics`, plus `draw_talents` and `draw_natures` wired into `layout.rs` (verified against `life13-founders.json` vectors).
+- [x] `body.ts` + `tasks.ts` -> `body.rs`, `tasks.rs`: closed-form `energy_at`, `water_at`, `first_threshold_minute`, `water_thresholds`, `new_hydration`, `TaskKind`/`Warmth`/`ActionReason`/`TaskRecord`/`Load`, `sleep_cost_of`, `food_kg`, `load_of`, `load_kg`, `speed_for_load`, `task_rates`, `start_task`, and pure-integer `position_along` / `position_at`.
 
 ### Stage D — Spatial Knowledge, Pathfinding & Ways
 11. `perception.ts` + `bankSearch.ts` -> `perception.rs`, `bank_search.rs`: triangle knowledge bitset, chunk pieces, resurvey rule.

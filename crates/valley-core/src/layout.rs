@@ -9,6 +9,7 @@ use crate::mesh::{
     ChunkLinks, GROUND_AREA, GroundMesh, MeshSettings, build_chunk_links, build_mesh,
     circle_walkable, on_walkable_ground, walkable_triangle,
 };
+use crate::nature::{NatureDraws, PersonNature, body_factor, draw_nature, personality_factor};
 use crate::places::{PlaceTable, SpatialIndex, build_places};
 use crate::rng::{StreamKind, derive_stream_seed, random_int};
 use crate::terrain::{DIRT, GRASS, STONE, Terrain, cell_of, generate_terrain};
@@ -95,6 +96,59 @@ impl Draws {
         self.state = next;
         val as i32
     }
+}
+
+/// Born talent z-scores for foraging, wood, and craft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Talents {
+    pub forage: i32,
+    pub wood: i32,
+    pub craft: i32,
+}
+
+/// Drawn founder talents and known axe technique bitmask (`1` = flaked, `2` = tranchet, `4` = ground).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FounderTalent {
+    pub talents: Talents,
+    pub known: u8,
+}
+
+/// Draws every founder's talents and starting axe techniques from the `Talent` stream.
+pub fn draw_talents(config: &ValleyConfig) -> Vec<FounderTalent> {
+    let mut draws = NatureDraws::new(derive_stream_seed(config.seed, StreamKind::Talent));
+    let count = config.founders.max(0) as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let talents = Talents {
+            forage: draws.normal(),
+            wood: draws.normal(),
+            craft: draws.normal(),
+        };
+        let tranchet = draws.int(1_000) < config.founder_tranchet_per_mille.0;
+        let ground = draws.int(1_000) < config.founder_ground_per_mille.0;
+        let known = 1u8 | if tranchet { 2 } else { 0 } | if ground { 4 } else { 0 };
+        out.push(FounderTalent { talents, known });
+    }
+    out
+}
+
+/// Draws every founder's correlated body, personality traits, and derived nature from
+/// the independent `Body` and `Traits` streams. Missing ages default to `18_000` (18 years).
+pub fn draw_natures(
+    config: &ValleyConfig,
+    ages_milli: &[i32],
+) -> Result<Vec<PersonNature>, LayoutError> {
+    let mut bodies = NatureDraws::new(derive_stream_seed(config.seed, StreamKind::Body));
+    let mut traits = NatureDraws::new(derive_stream_seed(config.seed, StreamKind::Traits));
+    let bf = body_factor(config).map_err(LayoutError)?;
+    let tf = personality_factor(config).map_err(LayoutError)?;
+    let count = config.founders.max(0) as usize;
+    let mut out = Vec::with_capacity(count);
+    for id in 0..count {
+        let age = ages_milli.get(id).copied().unwrap_or(18_000);
+        out.push(draw_nature(config, &mut bodies, &mut traits, &bf, &tf, age));
+    }
+    Ok(out)
 }
 
 /// Draws every founder's birth minute from the `Age` stream so at minute 0 they have exact drawn age.
@@ -963,5 +1017,86 @@ mod tests {
         assert_eq!(b1, b2);
         assert_eq!(b1.len(), cfg.founders as usize);
         assert!(b1.iter().all(|m| m.0 < 0));
+    }
+
+    #[test]
+    fn draw_natures_and_talents_are_repeatable_prefix_stable_and_match_life13_vectors() {
+        let cfg = ValleyConfig::default();
+        let n1 = draw_natures(&cfg, &[]).expect("natures");
+        let n2 = draw_natures(&cfg, &[]).expect("natures repeat");
+        assert_eq!(n1, n2);
+        let n8 = draw_natures(
+            &ValleyConfig {
+                founders: 8,
+                ..cfg.clone()
+            },
+            &[],
+        )
+        .expect("8 natures");
+        assert_eq!(n8, n1[..8]);
+
+        let t3 = draw_talents(&ValleyConfig {
+            founders: 3,
+            ..cfg.clone()
+        });
+        assert_eq!(t3, draw_talents(&cfg)[..3]);
+
+        // Exact vectors from `archive/ts-browser-life19:src/valley/life13-founders.json`.
+        type TalentVector = (usize, i32, i32, i32, u8);
+        let expected_seeds: &[(u32, &[TalentVector])] = &[
+            (
+                20_260_813,
+                &[
+                    (0, -824, -29, 240, 1),
+                    (1, 437, 752, -762, 1),
+                    (2, 621, -147, 1_113, 1),
+                    (6, 1_553, 123, 1_098, 3),
+                    (17, -2_072, -917, -292, 7),
+                    (39, -212, 1_093, -1_054, 5),
+                ],
+            ),
+            (
+                1,
+                &[
+                    (0, 59, -277, 1_948, 3),
+                    (1, -808, -89, -807, 3),
+                    (2, 1_693, 628, -19, 1),
+                    (6, 712, 1_425, 158, 5),
+                    (17, -814, 2_254, 1_031, 1),
+                    (39, 873, -902, 362, 3),
+                ],
+            ),
+            (
+                2,
+                &[
+                    (0, 377, 1_016, -798, 1),
+                    (1, -854, 1_259, 202, 1),
+                    (2, 331, -392, -846, 1),
+                    (6, -178, -1_558, -600, 1),
+                    (17, -367, 504, -127, 1),
+                    (39, 1_663, -201, 1_897, 1),
+                ],
+            ),
+        ];
+        for &(seed, checks) in expected_seeds {
+            let talents = draw_talents(&ValleyConfig {
+                seed,
+                ..cfg.clone()
+            });
+            for &(idx, forage, wood, craft, known) in checks {
+                assert_eq!(
+                    talents[idx],
+                    FounderTalent {
+                        talents: Talents {
+                            forage,
+                            wood,
+                            craft,
+                        },
+                        known,
+                    },
+                    "seed={seed} idx={idx}"
+                );
+            }
+        }
     }
 }

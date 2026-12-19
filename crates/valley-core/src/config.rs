@@ -166,37 +166,14 @@ const fn pm_array<const N: usize>(vals: [i32; N]) -> [PerMille; N] {
     out
 }
 
-/// Integer Cholesky factor `L` (in thousandths) for a correlation matrix `size x size`
-/// defined by upper-triangle pairs in thousandths (`-999..=999`).
-pub fn integer_cholesky<const N: usize>(pairs: &[PerMille]) -> Result<[[i32; N]; N], String> {
-    let expected = N * (N - 1) / 2;
-    if pairs.len() != expected {
-        return Err(format!(
-            "expected {expected} correlations, got {}",
-            pairs.len()
-        ));
-    }
-    let mut corr = [[0i64; N]; N];
-    let mut k = 0usize;
-    for (i, row) in corr.iter_mut().enumerate() {
-        row[i] = 1_000;
-    }
-    for i in 0..N {
-        for j in (i + 1)..N {
-            let v = i64::from(pairs[k].0);
-            k += 1;
-            if v.abs() > 999 {
-                return Err("correlations must be integers from -999 to 999".to_string());
-            }
-            corr[i][j] = v;
-            corr[j][i] = v;
-        }
-    }
-
+/// Integer Cholesky factor `L` (in thousandths) for a correlation matrix `size x size`.
+pub fn integer_cholesky_matrix<const N: usize>(
+    corr: &[[i32; N]; N],
+) -> Result<[[i32; N]; N], String> {
     let mut l = [[0i64; N]; N];
     for i in 0..N {
         for j in 0..=i {
-            let mut n = 1_000 * corr[i][j];
+            let mut n = 1_000 * i64::from(corr[i][j]);
             for col in 0..j {
                 n -= l[i][col] * l[j][col];
             }
@@ -222,6 +199,35 @@ pub fn integer_cholesky<const N: usize>(pairs: &[PerMille]) -> Result<[[i32; N];
         }
     }
     Ok(out)
+}
+
+/// Integer Cholesky factor `L` (in thousandths) for a correlation matrix `size x size`
+/// defined by upper-triangle pairs in thousandths (`-999..=999`).
+pub fn integer_cholesky<const N: usize>(pairs: &[PerMille]) -> Result<[[i32; N]; N], String> {
+    let expected = N * (N - 1) / 2;
+    if pairs.len() != expected {
+        return Err(format!(
+            "expected {expected} correlations, got {}",
+            pairs.len()
+        ));
+    }
+    let mut corr = [[0i32; N]; N];
+    let mut k = 0usize;
+    for (i, row) in corr.iter_mut().enumerate() {
+        row[i] = 1_000;
+    }
+    for i in 0..N {
+        for j in (i + 1)..N {
+            let v = pairs[k].0;
+            k += 1;
+            if v.abs() > 999 {
+                return Err("correlations must be integers from -999 to 999".to_string());
+            }
+            corr[i][j] = v;
+            corr[j][i] = v;
+        }
+    }
+    integer_cholesky_matrix(&corr)
 }
 
 /// Complete Life 19 configuration required to build and run a deterministic valley.
