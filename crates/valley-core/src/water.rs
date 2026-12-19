@@ -41,6 +41,25 @@ pub struct WaterGrid {
     pub bodies: Vec<WaterBody>,
 }
 
+impl WaterGrid {
+    /// Empty placeholder grid used after immutable simulation navigation is extracted.
+    pub fn empty() -> Self {
+        Self {
+            shore: None,
+            cells: 0,
+            cell_cm: Cm(0),
+            bed: Vec::new(),
+            level: Vec::new(),
+            parent: Vec::new(),
+            rank: Vec::new(),
+            order: Vec::new(),
+            catchment_m2: Vec::new(),
+            body: Vec::new(),
+            bodies: Vec::new(),
+        }
+    }
+}
+
 /// Validation failure when constructing a [`WaterGrid`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaterError(pub String);
@@ -51,43 +70,47 @@ impl core::fmt::Display for WaterError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeapItem {
+    priority: i64,
+    id: u32,
+}
+
 /// Stable integer-priority binary min-heap keyed by `(priority, id)`, shared by drainage and route search.
 #[derive(Debug, Clone, Default)]
 pub struct CellHeap {
-    ids: Vec<u32>,
-    priorities: Vec<i64>,
+    items: Vec<HeapItem>,
 }
 
 impl CellHeap {
     pub fn with_capacity(cap: usize) -> Self {
         Self {
-            ids: Vec::with_capacity(cap),
-            priorities: Vec::with_capacity(cap),
+            items: Vec::with_capacity(cap),
         }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.ids.len()
+        self.items.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
+        self.items.is_empty()
     }
 
     #[inline]
     pub fn min_priority(&self) -> Option<i64> {
-        self.priorities.first().copied()
+        self.items.first().map(|it| it.priority)
     }
 
+    #[inline]
     pub fn clear(&mut self) {
-        self.ids.clear();
-        self.priorities.clear();
+        self.items.clear();
     }
 
     pub fn reprioritize(&mut self, mut priority_of: impl FnMut(u32) -> Option<i64>) {
-        let unique: BTreeSet<u32> = self.ids.iter().copied().collect();
+        let unique: BTreeSet<u32> = self.items.iter().map(|it| it.id).collect();
         self.clear();
         for id in unique {
             if let Some(priority) = priority_of(id) {
@@ -96,58 +119,58 @@ impl CellHeap {
         }
     }
 
+    #[inline]
     pub fn push(&mut self, id: u32, priority: i64) {
-        let mut i = self.ids.len();
-        self.ids.push(id);
-        self.priorities.push(priority);
+        let mut i = self.items.len();
+        self.items.push(HeapItem { priority, id });
         while i > 0 {
             let p = (i - 1) >> 1;
-            let parent_prio = self.priorities[p];
-            if priority > parent_prio || (priority == parent_prio && id >= self.ids[p]) {
+            let parent = self.items[p];
+            if priority > parent.priority || (priority == parent.priority && id >= parent.id) {
                 break;
             }
-            self.ids[i] = self.ids[p];
-            self.priorities[i] = parent_prio;
+            self.items[i] = parent;
             i = p;
         }
-        self.ids[i] = id;
-        self.priorities[i] = priority;
+        self.items[i] = HeapItem { priority, id };
     }
 
+    #[inline]
     pub fn pop(&mut self) -> Option<(u32, i64)> {
         let prio = self.min_priority()?;
         Some((self.pop_id(), prio))
     }
 
     /// Pops the lowest `(priority, id)` entry. Panics if empty.
+    #[inline]
     pub fn pop_id(&mut self) -> u32 {
-        assert!(!self.ids.is_empty(), "cannot pop an empty cell heap");
-        let first = self.ids[0];
-        let last_id = self.ids.pop().expect("non-empty heap");
-        let last_prio = self.priorities.pop().expect("non-empty heap");
-        let count = self.ids.len();
+        assert!(!self.items.is_empty(), "cannot pop an empty cell heap");
+        let first = self.items[0].id;
+        let last = self.items.pop().expect("non-empty heap");
+        let count = self.items.len();
         if count > 0 {
             let mut i = 0usize;
             while 2 * i + 1 < count {
                 let mut child = 2 * i + 1;
-                if child + 1 < count
-                    && (self.priorities[child + 1] < self.priorities[child]
-                        || (self.priorities[child + 1] == self.priorities[child]
-                            && self.ids[child + 1] < self.ids[child]))
-                {
-                    child += 1;
+                let mut best = self.items[child];
+                if child + 1 < count {
+                    let right = self.items[child + 1];
+                    if right.priority < best.priority
+                        || (right.priority == best.priority && right.id < best.id)
+                    {
+                        child += 1;
+                        best = right;
+                    }
                 }
-                let child_prio = self.priorities[child];
-                if child_prio > last_prio || (child_prio == last_prio && self.ids[child] >= last_id)
+                if best.priority > last.priority
+                    || (best.priority == last.priority && best.id >= last.id)
                 {
                     break;
                 }
-                self.ids[i] = self.ids[child];
-                self.priorities[i] = child_prio;
+                self.items[i] = best;
                 i = child;
             }
-            self.ids[i] = last_id;
-            self.priorities[i] = last_prio;
+            self.items[i] = last;
         }
         first
     }

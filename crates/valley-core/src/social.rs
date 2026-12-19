@@ -1,7 +1,6 @@
 //! Hearth rings, group formation, joining, and dissolution
 //! ported from `archive/ts-browser-life19:src/valley/social.ts`.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::config::ValleyConfig;
@@ -79,7 +78,7 @@ pub struct SocialMember {
     pub wood: Kg,
     pub known_flags: Vec<usize>,
     pub met_minute: Vec<i64>,
-    pub met_position: BTreeMap<usize, PointCm>,
+    pub met_position: Vec<Option<PointCm>>,
     pub knowledge: Arc<Knowledge>,
 }
 
@@ -253,7 +252,11 @@ pub fn meet(
             if person.group_id.is_none() && (hooks.lives_with_parent)(person.id) {
                 return None;
             }
-            let pos = members[forager_idx].met_position.get(&person.id).copied()?;
+            let pos = members[forager_idx]
+                .met_position
+                .get(person.id)
+                .copied()
+                .flatten()?;
             Some((person.id, person.alive, pos))
         })
         .collect();
@@ -282,7 +285,11 @@ pub fn meet(
         }));
     }
 
-    let observed = members[forager_idx].met_position.get(&other_id).copied()?;
+    let observed = members[forager_idx]
+        .met_position
+        .get(other_id)
+        .copied()
+        .flatten()?;
     let flag = PointCm::new(
         Cm((forager_pos.x.0 + observed.x.0).div_euclid(2)),
         Cm((forager_pos.y.0 + observed.y.0).div_euclid(2)),
@@ -402,7 +409,7 @@ mod tests {
             wood: Kg::ZERO,
             known_flags: Vec::new(),
             met_minute: vec![-1; people],
-            met_position: BTreeMap::new(),
+            met_position: vec![None; people],
             knowledge: Arc::new(knowledge),
         }
     }
@@ -449,7 +456,7 @@ mod tests {
         // Person 0 sees person 1 -> founds group 0 at midpoint without moving either person.
         let m1_pos = members[1].position;
         members[0].met_minute[1] = 600;
-        members[0].met_position.insert(1, m1_pos);
+        members[0].met_position[1] = Some(m1_pos);
         let founded =
             meet(&c, &nav, &mut groups, &mut members, 0, Minute(600), &hooks).expect("found");
         match founded {
@@ -465,7 +472,7 @@ mod tests {
 
         // Person 2 sees person 1 -> joins group 0.
         members[2].met_minute[1] = 600;
-        members[2].met_position.insert(1, m1_pos);
+        members[2].met_position[1] = Some(m1_pos);
         let joined =
             meet(&c, &nav, &mut groups, &mut members, 2, Minute(600), &hooks).expect("join");
         assert!(matches!(joined, GroupEvent::Join(_)));

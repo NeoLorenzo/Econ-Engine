@@ -2,12 +2,12 @@
 //! seasonal crops, fish growth, lifecycle events, campfires, and mid-sleep rate updates
 //! ported from `archive/ts-browser-life19:src/valley/world.ts`.
 
-use crate::body::first_threshold_minute;
+use crate::body::first_threshold_minute_map;
 use crate::calendar::{day_of_year, is_daylight, minute_of_day, year_of};
 use crate::clock::{WakeEntry, WakeKind, WakePhase};
 use crate::engine::{
     FireTendEvent, FishRegrowthEvent, HarvestEvent, RateChangeEvent, RegrowthEvent,
-    StoreSpoiledEvent, ValleyEvent, ValleyState,
+    StoreSpoiledEvent, ValleyEvent, ValleyState, ValleyWorkspace,
 };
 use crate::fire::burn_fires;
 use crate::fish::fish_growth;
@@ -22,21 +22,26 @@ use crate::stores::spoil_store;
 use crate::tasks::{RateChange, TaskKind};
 use crate::ties::fade_ties;
 use crate::units::Minute;
-use crate::wake::{address, person_wake_cached};
+use crate::wake::{address, person_wake_with_workspace};
 use crate::work::{sleep_cost_of, tend_fire, warmth_of};
 
 /// Advances the world at hourly boundaries (and midnight maintenance when `minute % 1440 == 0`).
 pub fn world_wake(state: &mut ValleyState, minute: Minute) -> Vec<ValleyEvent> {
-    let mut kcaches = vec![crate::routes::KnowledgeCache::default(); state.foragers.len()];
-    world_wake_cached(state, minute, &mut kcaches)
+    let mut workspace = ValleyWorkspace::for_valley(state);
+    world_wake_with_workspace(state, minute, &mut workspace)
 }
 
-pub(crate) fn world_wake_cached(
+pub(crate) fn world_wake_with_workspace(
     state: &mut ValleyState,
     minute: Minute,
-    kcaches: &mut Vec<crate::routes::KnowledgeCache>,
+    workspace: &mut ValleyWorkspace,
 ) -> Vec<ValleyEvent> {
-    let mut events = vec![ValleyEvent::World { minute }];
+    let record = state.record_events;
+    let mut events = if record {
+        vec![ValleyEvent::World { minute }]
+    } else {
+        Vec::new()
+    };
 
     if minute_of_day(minute) == 0 {
         // Stored lots spoil first, owners alive or dead.
@@ -160,14 +165,14 @@ pub(crate) fn world_wake_cached(
             state,
             minute,
             |st, id, fate| {
-                if kcaches.len() <= id {
-                    kcaches.resize_with(id + 1, Default::default);
-                }
-                person_wake_cached(st, id, minute, WakeKind::Address, fate, &mut kcaches[id])
+                workspace.ensure_people(id + 1);
+                person_wake_with_workspace(st, id, minute, WakeKind::Address, fate, workspace)
             },
             |st, id| address(st, id, minute),
         );
-        events.extend(lc_events);
+        if record {
+            events.extend(lc_events);
+        }
     }
 
     // Shared group campfires.
@@ -237,7 +242,7 @@ pub(crate) fn world_wake_cached(
                 energy_per_hour: rate,
             }));
             let end_minute = task.end_minute;
-            let threshold = first_threshold_minute(&pcfg, task, Some(&state.body_routes));
+            let threshold = first_threshold_minute_map(&pcfg, task, Some(&state.body_routes));
             state
                 .queue
                 .cancel_person(id as u32, Some(WakeKind::Threshold));

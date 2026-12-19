@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::body::{BodyRoute, energy_at};
+use crate::body::{BodyRoute, energy_at, energy_at_map};
 use crate::calendar::day_of;
 use crate::config::ValleyConfig;
 use crate::food::{
@@ -284,9 +284,20 @@ pub fn gift_minutes(forage_rate: i32, wood_rate: i32, good: GiftGood, amount: i6
     (i128::from(amount) * 60).div_euclid(i128::from(rate)) as i64
 }
 
-fn energy_now(person: &TiePerson, minute: Minute, routes: Option<&[BodyRoute]>) -> i64 {
+fn energy_now(
+    person: &TiePerson,
+    minute: Minute,
+    routes: Option<&[BodyRoute]>,
+    routes_map: Option<&BTreeMap<usize, BodyRoute>>,
+) -> i64 {
     match person.task.as_ref() {
-        Some(task) => i64::from(energy_at(task, minute, routes).kcal.0).max(0),
+        Some(task) => {
+            let e = match routes_map {
+                Some(m) => energy_at_map(task, minute, Some(m)),
+                None => energy_at(task, minute, routes),
+            };
+            i64::from(e.kcal.0).max(0)
+        }
         None => i64::from(person.energy_kcal.0),
     }
 }
@@ -298,11 +309,22 @@ pub fn spare_of(
     minute: Minute,
     routes: Option<&[BodyRoute]>,
 ) -> i64 {
+    spare_of_ctx(giver, good, minute, routes, None)
+}
+
+fn spare_of_ctx(
+    giver: &TiePerson,
+    good: GiftGood,
+    minute: Minute,
+    routes: Option<&[BodyRoute]>,
+    routes_map: Option<&BTreeMap<usize, BodyRoute>>,
+) -> i64 {
     match good {
         GiftGood::Wood => (i64::from(giver.wood.0) - i64::from(giver.wood_stock_target.0)).max(0),
         GiftGood::Food => {
-            let need_self =
-                (i64::from(giver.satiation_kcal.0) - energy_now(giver, minute, routes)).max(0);
+            let need_self = (i64::from(giver.satiation_kcal.0)
+                - energy_now(giver, minute, routes, routes_map))
+            .max(0);
             (carried_kcal(&giver.carried) - need_self).max(0)
         }
     }
@@ -345,6 +367,7 @@ pub struct TieContext<'a> {
     pub config: &'a ValleyConfig,
     pub day_totals: &'a mut TieDayTotals,
     pub routes: Option<&'a [BodyRoute]>,
+    pub routes_map: Option<&'a BTreeMap<usize, BodyRoute>>,
 }
 
 /// `giver`, asked by `asker` for `good`, gives from spare stock or refuses.
@@ -362,7 +385,7 @@ pub fn give(
     let giver_id = people[giver_idx].id;
     let asker_id = people[asker_idx].id;
     let tie = tie_of(&people[giver_idx].ties, asker_id);
-    let amount = spare_of(&people[giver_idx], good, minute, ctx.routes)
+    let amount = spare_of_ctx(&people[giver_idx], good, minute, ctx.routes, ctx.routes_map)
         .min(lack_of(&people[asker_idx], good));
 
     let refuse =
@@ -920,6 +943,7 @@ mod tests {
             config: &c,
             day_totals: &mut totals,
             routes: None,
+            routes_map: None,
         };
         let res = ask(&mut ctx, &mut people, 0, &[1], Minute(600), false, |_, _| 0);
         match res.events[0] {
@@ -1059,6 +1083,7 @@ mod tests {
             config: &c,
             day_totals: &mut t3,
             routes: None,
+            routes_map: None,
         };
         let ref_ev = ask(&mut ctx3, &mut p3, 0, &[1, 2], Minute(600), false, |_, _| 0).events;
         assert!(matches!(

@@ -1,4 +1,4 @@
-# Status: Native Rust Migration (Phase 1 + Stages A–G Complete)
+# Status: Native Rust Migration (Phase 1 + Stages A–H Complete)
 
 ## Phase 1 Summary
 
@@ -85,4 +85,32 @@ Port Life 19 bottom-up in strict dependency order, keeping `cargo fmt --check`, 
 
 #### Merge Readiness
 - Local tag `archive/ts-browser-life19` is present and intact.
-- Existing draft PR #99 (`native-rust-foundation`) predates Stages A–G and should be updated or replaced when merging `port-life19-stage-g` into `main` (left for owner decision).
+- Existing draft PR #99 (`native-rust-foundation`) predates Stages A–H and should be updated or replaced when merging `perf-stage-h-hotloop` into `main` (left for owner decision).
+
+---
+
+### Stage H — Native Rust Hot-Loop Speed-Up & Memory Compaction (`perf-stage-h-hotloop`)
+
+Branched from `port-life19-stage-g` (`4f8d066`) with **zero simulation behaviour change** (all 24 canonical fingerprints + determinism replay and 90-day digest `0x6a40b45ff66dc3e9` match Stage G bit-for-bit).
+
+#### Key Architectural & Hot-Loop Changes (Waves 1–10)
+- **Hoisted shared workspace (`ValleyWorkspace`, `ValleyRunner`, `advance_valley_with_cache`):** moved `SearchBuffers` (SoA layout, `in_edge: Vec<u8>`, dropped `px2`/`py2`), `height_cache`, `ground_cache`, `full_chunk_corridors` (capped at `8,192`), `body_stamp`, `carry_stamp`, `seen_chunk_stamp`, `route_entries`, `portals`, `portal_min_s`, `funnel_pts`, `funnel_path`, `cut_pieces`, `added_triangles`, and `food_ties` out of per-person `KnowledgeCache` onto one reusable engine workspace. Updated `valley-cli`, `valley-video`, and `tests/fingerprints.rs` to reuse it across steps and frames.
+- **Terrain & memory compaction:** `create_valley` drops `shore` and `layout.terrain` and moves `layout.mesh`, `nav_ground`, and `chunk_links` into `NavMap`; `valley-video` calls `create_valley_with_shore(..., true)` and releases render geometry after building its background pixmaps. Replaced `BankMemorySet` `BTreeMap` node graphs with copy-on-write flat `Bitset` + `body_slot_bits` (424 B/person), sorted `Vec<BodyBox>`, and dense `BodyGrid::slot_cells`. Replaced `routes` / `body_routes` / `route_paths` `Vec`s with `BTreeMap<usize, ...>` + `next_route_id` and immediate `release_route_if_unused` (eliminated the unbounded `24.0 MB` 90-day route leak; `routes_vec=0.0 MB`, `routes=0` at day 90).
+- **Perception, pathfinding & scheduling hot loops:** O(1) `WakeQueue::cancel_person` via per-person generation counters; `Knowledge` chunk row completion mask (`done_row_mask`, `done_chunk_count`, `all_chunks_done`, reset in `forget_triangle`); `Components::frontier_bits` + stamped `carry_components_scratch`; dense `Pieces::chunks` + deduplicated `chunk_edges`; precomputed `NavMap` half-edge LUTs (`edge_mx2`, `edge_my2`, `opp_edge`, `tri_mid_step`, `min_s_by_halfedge`, `gap_floor_lut`, `gap_ceil_lut`); monomorphized `corridor_of_half_inner::<FILTERED>`; `i64` fast paths in exact segment/triangle math; cached `known_food_cells` with exact row-major `food_ties` replay + `checked_food_list`; `AxeActorRef` / `plan_hut_ref` zero-clone `local_view_of`; compact `tie_people` with `can_count` / `can_pair` filtering; `met_position` flat `Vec`; and `for_each_place_within`.
+- **Test fixture sync:** updated two `tests/engine.rs` fixtures that mutated `PersonMemory::known_places` / `place_checked_minute` directly to also bump `known_food_rev` and populate `checked_food_list`.
+
+#### Before / After `--release` Benchmarks (`i9-13900HX`, 32 logical cores, 31.7 GB RAM)
+
+| Run | Stage G Baseline (`4f8d066`) | Stage H (`perf-stage-h-hotloop`) | Change / vs Target |
+| --- | --- | --- | --- |
+| `bench --days 30` (40f, 4 km, seed `20260813`) | `init=3.66s`, `sim=63.11s` (`2,103.73 ms/day`), `1,734.0 MB` peak | `init=3.45s`, `sim=5.83s` (`194.23 ms/day`, `5.15 days/s`, `17,259 wakes/s`), digest `0x2b6912ec4aee3920` | **`10.8×` faster** sim |
+| `bench --days 90` (40f, 4 km, seed `20260813`) | `init=4.16s`, `sim=140.01s` (`1,555.64 ms/day`, `0.64 days/s`, `1,923 wakes/s`), `~1.1–1.5 GB` RSS | `init=3.21s`, `sim=16.00s` (`177.81 ms/day`, `5.62 days/s`, `0.062 years/s`, `16,827 wakes/s`), digest `0x6a40b45ff66dc3e9` | **`8.75×` faster** sim (**`12.7×`** vs pre-opt Stage G `2,257.47 ms/day`); **`< 50 ms/day` target not yet met** (`3.56×` gap) |
+| Steady-state RSS (`bench --days 90` curve) | `~1.1–1.5 GB` | `96.0 MB` right after `init`+workspace -> **`147.2 MB`** at day 90 (transient `init` peak **`468.8 MB`** at `t=1.8–2.0s` while `shore`/terrain coexist before drop) | **`< 150 MB` steady-state sim RSS met** (`> 8×` lower); `init` peak remains `468.8 MB` |
+| `sweep --seeds 8 --days 30` | `1,216.72s` wall (`--threads 2`, `0.20 sim-days/s`, `3.48 GB` peak) | `26.32s` wall (`threads=32`, `total_sim=95.93s`, `9.12 sim-days/s`, `0.101 sim-years/s`, **`3,712.5 MB`** peak during parallel `init`) | **`46.2×` faster** wall time (`45.6×` higher throughput) |
+| 24-scenario `fingerprints` (`--release --include-ignored --test-threads=1`) | 24/24 pinned + determinism | **25/25 passed** in `93.64s` (daily `check_interval_invariants` enabled) | Bit-for-bit identical |
+
+#### Remaining Profile & Follow-Up (Stage I)
+Pre-cleanup 90-day profile (`sim=17.89s` with `prof.rs` overhead; `16.00s` without) is broadly flat — no single bottleneck remains:
+- `FG_FISH` (`2.98s`, 55.4k calls), `FUNNEL_CUT` (`2.20s`, 141.9k calls: `SEG_LOOP` `0.95s`, `FUNNEL_ONLY` `0.64s`, `CUT_PATH_ONLY` `0.58s`), `OBSERVE_AT` (`1.82s`), `FG_GRID` (`1.78s`), `CORRIDOR_OF` (`0.91s`), `NEAREST_BANKS` (`0.88s`), `PIECE_CHAIN` (`0.75s`), `WATER_GOAL` (`0.53s`), `FG_FLOOR` (`0.50s`), `ARRIVAL` (`0.46s`), `LOCATE_PEOPLE` (`0.43s`), `FG_REACH` (`0.41s`), `LOCAL_VIEW_OF` (`0.39s`).
+- Memory breakdown (end of day 90): `ws_comp=26.4 MB`, `ws_pieces=21.7 MB`, `nav_mesh=11.3 MB`, `nav_banks=9.0 MB`, `ws_search=5.9 MB`, `layout_idx=4.5 MB`, `ways=2.8 MB`, `routes_vec=0.0 MB` (remaining `~65 MB` is allocator/runtime pages and small caches).
+- Reaching `< 50 ms/day` (`< 4.5s` for 90 days) requires higher-level caching/algorithmic changes across `FG_FISH`, `FUNNEL_CUT` (e.g., caching cut segment geometry on `Way`), `FG_GRID`, `PLAN_CORRIDOR`, and `OBSERVE_AT`; lowering the `sweep` peak from `3.71 GB` requires trimming or dropping transient `shore`/terrain buffers earlier inside `create_valley` or capping concurrent `init` phases.

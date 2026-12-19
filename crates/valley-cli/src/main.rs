@@ -3,8 +3,8 @@ use rayon::prelude::*;
 use std::time::{Duration, Instant};
 use valley_core::config::ValleyConfig;
 use valley_core::engine::{
-    DeathCause, ValleyDigest, ValleyState, advance_valley, clone_valley, create_valley,
-    valley_digest,
+    DeathCause, ValleyDigest, ValleyState, ValleyWorkspace, advance_valley_with_cache,
+    clone_valley, create_valley, valley_digest,
 };
 use valley_core::growth::{age_milli, age_years};
 use valley_core::invariants::{check_interval_invariants, check_valley_invariants};
@@ -302,16 +302,21 @@ fn execute_simulation_with_config(
     }
 
     let sim_start = Instant::now();
+    let mut workspace = ValleyWorkspace::for_valley(&state);
     if params.check_invariants {
         for day in 1..=u64::from(params.days) {
             let target = Minute((day as i64) * MINUTES_PER_DAY);
             let before = clone_valley(&state);
-            advance_valley(&mut state, target);
+            advance_valley_with_cache(&mut state, target, &mut workspace);
             check_interval_invariants(&before, &state)
                 .map_err(|errs| format!("day {day} invariant error: {}", errs[0].message))?;
         }
     } else if params.days > 0 {
-        advance_valley(&mut state, Minute(i64::from(params.days) * MINUTES_PER_DAY));
+        advance_valley_with_cache(
+            &mut state,
+            Minute(i64::from(params.days) * MINUTES_PER_DAY),
+            &mut workspace,
+        );
     }
     let sim_elapsed = sim_start.elapsed();
     let total_elapsed = total_start.elapsed();

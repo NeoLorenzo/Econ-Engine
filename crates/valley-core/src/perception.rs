@@ -1,19 +1,18 @@
 //! Wake-up perception, chunk occupancy indexing, survey/resurvey rule, and route arrival scheduling
 //! ported from `archive/ts-browser-life19:src/valley/perception.ts`.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::bank_search::BankMemorySet;
 use crate::clock::{WakeEntry, WakeKind, WakePhase, WakeQueue};
 use crate::config::ValleyConfig;
 use crate::geometry::distance_sq;
-use crate::places::{PlaceStocks, PlaceTable, SpatialIndex, place_at, places_within};
+use crate::places::{PlaceTable, SpatialIndex, for_each_place_within, place_at, places_within};
 use crate::routes::{
-    BankMemory, Knowledge, KnowledgeCache, NavMap, Route, TIME_UNITS_PER_MINUTE, carry_components,
-    carry_pieces, chunk_of, knows, learn_triangle,
+    BankMemory, Knowledge, KnowledgeCache, NavMap, Route, SharedNavScratch, TIME_UNITS_PER_MINUTE,
+    carry_components_scratch, carry_pieces, chunk_of, knows, learn_triangle,
 };
-use crate::tasks::{RoutePath, TaskKind, TaskRecord, position_at};
+use crate::tasks::{RoutePath, TaskKind, TaskRecord, position_at, position_at_map};
 use crate::units::{Minute, Ml, PointCm};
 use crate::view::PlaceKind;
 
@@ -84,8 +83,12 @@ pub struct PersonMemory {
     pub place_logs: Vec<i32>,
     pub seen_minute: Vec<i64>,
     pub met_minute: Vec<i64>,
-    pub met_position: BTreeMap<usize, PointCm>,
+    pub met_position: Vec<Option<PointCm>>,
     pub known_flags: Vec<usize>,
+    /// Monotonic counter bumped whenever a previously unknown place is discovered.
+    pub known_food_rev: u64,
+    /// Unique berry/hazel place IDs that have ever been stood on and checked (`place_checked_minute >= 0`).
+    pub checked_food_list: Vec<u32>,
 }
 
 impl PersonMemory {
@@ -102,8 +105,31 @@ impl PersonMemory {
             place_logs: vec![-1; place_count],
             seen_minute: vec![-1; people_count],
             met_minute: vec![-1; people_count],
-            met_position: BTreeMap::new(),
+            met_position: vec![None; people_count],
             known_flags: Vec::new(),
+            known_food_rev: 0,
+            checked_food_list: Vec::new(),
+        }
+    }
+
+    /// Creates per-person memory using compact bitset bank storage sized to `nav.access_banks`.
+    pub fn new_for_nav(id: usize, nav: &NavMap, place_count: usize, people_count: usize) -> Self {
+        Self {
+            id,
+            knowledge: Arc::new(Knowledge::new_empty(nav.mesh.triangles)),
+            known_banks: BankMemorySet::for_nav(nav),
+            survey: None,
+            known_places: vec![-1; place_count],
+            place_checked_minute: vec![-1; place_count],
+            place_stock: vec![-1; place_count],
+            place_wood: vec![-1; place_count],
+            place_logs: vec![-1; place_count],
+            seen_minute: vec![-1; people_count],
+            met_minute: vec![-1; people_count],
+            met_position: vec![None; people_count],
+            known_flags: Vec::new(),
+            known_food_rev: 0,
+            checked_food_list: Vec::new(),
         }
     }
 
@@ -123,6 +149,12 @@ impl PersonMemory {
     #[inline]
     pub fn learn_bank(&mut self, memory: BankMemory) -> bool {
         self.known_banks.learn(memory)
+    }
+
+    /// Learns a bank memory by dense `NavMap::access_banks` slot using compact bitset storage.
+    #[inline]
+    pub fn learn_bank_slot(&mut self, slot: usize, body_id: i32) -> bool {
+        self.known_banks.learn_slot(slot, body_id)
     }
 }
 
@@ -176,18 +208,57 @@ pub fn people_in_chunk(index: &PeopleIndex, chunk: usize) -> Vec<usize> {
     ids
 }
 
-/// Records each living person's chunk at `minute` without rebuilding chunk buckets.
-pub fn locate_people(
+/// Visits each person recorded in `chunk` in ascending ID order without allocating.
+#[inline]
+pub fn for_each_person_in_chunk(index: &PeopleIndex, chunk: usize, mut f: impl FnMut(usize)) {
+    let target = chunk as i32;
+    for (id, &c) in index.person_chunk.iter().enumerate() {
+        if c == target {
+            f(id);
+        }
+    }
+}
+
+/// Records each living person's chunk at `minute` backed by a sparse active route map.
+pub fn locate_people_iter_map<'a>(
     index: &mut PeopleIndex,
     nav: &NavMap,
-    people: &[PersonPresence<'_>],
+    people: impl Iterator<Item = PersonPresence<'a>>,
+    routes: &std::collections::BTreeMap<usize, RoutePath>,
+    minute: Minute,
+) {
+    for person in people {
+        if index.person_chunk.len() <= person.id {
+            index.person_chunk.resize(person.id + 1, -1);
+        }
+        index.person_chunk[person.id] = if !person.alive {
+            -1
+        } else if person
+            .task
+            .is_some_and(|t| matches!(t.kind, TaskKind::Walk | TaskKind::Carried))
+        {
+            chunk_of(
+                nav,
+                position_at_map(routes, person.position, person.task, minute),
+            ) as i32
+        } else {
+            chunk_of(nav, person.position) as i32
+        };
+    }
+}
+
+/// Records each living person's chunk at `minute` from an iterator without allocating a `Vec`.
+pub fn locate_people_iter<'a>(
+    index: &mut PeopleIndex,
+    nav: &NavMap,
+    people: impl Iterator<Item = PersonPresence<'a>>,
     routes: &[RoutePath],
     minute: Minute,
 ) {
-    if index.person_chunk.len() < people.len() {
-        index.person_chunk.resize(people.len(), -1);
-    }
     for person in people {
+        if index.person_chunk.len() <= person.id {
+            index.person_chunk.resize(person.id + 1, -1);
+        }
         index.person_chunk[person.id] = if !person.alive {
             -1
         } else if person
@@ -202,6 +273,17 @@ pub fn locate_people(
             chunk_of(nav, person.position) as i32
         };
     }
+}
+
+/// Records each living person's chunk at `minute` without rebuilding chunk buckets.
+pub fn locate_people(
+    index: &mut PeopleIndex,
+    nav: &NavMap,
+    people: &[PersonPresence<'_>],
+    routes: &[RoutePath],
+    minute: Minute,
+) {
+    locate_people_iter(index, nav, people.iter().copied(), routes, minute);
 }
 
 /// Locates people and rebuilds the chunk bucket lists.
@@ -233,11 +315,14 @@ pub struct ObservationContext<'a> {
     pub nav: &'a NavMap,
     pub places: &'a PlaceTable,
     pub place_index: &'a SpatialIndex,
-    pub stocks: &'a PlaceStocks,
+    pub food_stock: &'a [i32],
+    pub wood_stock: &'a [i32],
+    pub log_stock: &'a [i32],
     pub stone_stock: &'a [i32],
     pub people_index: &'a PeopleIndex,
     pub people: &'a [PersonPresence<'a>],
     pub routes: &'a [RoutePath],
+    pub routes_map: Option<&'a std::collections::BTreeMap<usize, RoutePath>>,
     pub groups: &'a [GroupFlag],
 }
 
@@ -248,6 +333,28 @@ pub fn observe_at(
     origin: PointCm,
     minute: Minute,
     cache: Option<&mut KnowledgeCache>,
+) -> ObservationEvent {
+    let mut owned_cache;
+    let kcache = match cache {
+        Some(c) => c,
+        None => {
+            owned_cache = KnowledgeCache::default();
+            &mut owned_cache
+        }
+    };
+    let mut scratch = SharedNavScratch::default();
+    observe_at_scratch(ctx, memory, origin, minute, kcache, &mut scratch, true)
+}
+
+/// Fast-path [`observe_at`] reusing `kcache` and `shared`, skipping event vector allocation when `record_events` is false.
+pub fn observe_at_scratch(
+    ctx: &ObservationContext<'_>,
+    memory: &mut PersonMemory,
+    origin: PointCm,
+    minute: Minute,
+    kcache: &mut KnowledgeCache,
+    shared: &mut SharedNavScratch,
+    record_events: bool,
 ) -> ObservationEvent {
     let config = ctx.config;
     let nav = ctx.nav;
@@ -265,7 +372,31 @@ pub fn observe_at(
         memory.survey = Some(origin);
     }
     let places = if surveying {
-        places_within(ctx.places, ctx.place_index, origin.x.0, origin.y.0, radius)
+        if record_events {
+            let v = places_within(ctx.places, ctx.place_index, origin.x.0, origin.y.0, radius);
+            for &id in &v {
+                if memory.known_places[id] < 0 {
+                    memory.known_food_rev += 1;
+                }
+                memory.known_places[id] = minute.0;
+            }
+            v
+        } else {
+            for_each_place_within(
+                ctx.places,
+                ctx.place_index,
+                origin.x.0,
+                origin.y.0,
+                radius,
+                |id| {
+                    if memory.known_places[id] < 0 {
+                        memory.known_food_rev += 1;
+                    }
+                    memory.known_places[id] = minute.0;
+                },
+            );
+            Vec::new()
+        }
     } else {
         Vec::new()
     };
@@ -283,16 +414,17 @@ pub fn observe_at(
         stock: None,
     };
 
-    for &id in &observation.places {
-        memory.known_places[id] = minute.0;
-    }
-
     if let Some(place_id) = place_at(ctx.places, ctx.place_index, origin.x.0, origin.y.0) {
         let kind = ctx.places.kind[place_id];
-        let food = ctx.stocks.food_stock[place_id];
-        let wood = ctx.stocks.wood_stock[place_id];
-        let logs = ctx.stocks.log_stock[place_id];
+        let food = ctx.food_stock[place_id];
+        let wood = ctx.wood_stock[place_id];
+        let logs = ctx.log_stock[place_id];
         let stones = ctx.stone_stock.get(place_id).copied().unwrap_or(0);
+        if memory.place_checked_minute[place_id] < 0
+            && matches!(kind, PlaceKind::BerryThicket | PlaceKind::HazelThicket)
+        {
+            memory.checked_food_list.push(place_id as u32);
+        }
         memory.place_checked_minute[place_id] = minute.0;
         memory.place_stock[place_id] = match kind {
             PlaceKind::BerryThicket | PlaceKind::HazelThicket => food,
@@ -301,59 +433,86 @@ pub fn observe_at(
         };
         memory.place_wood[place_id] = wood;
         memory.place_logs[place_id] = logs;
-        observation.stock = Some(ObservedPlaceStock {
-            place_id,
-            food,
-            wood,
-            logs,
-            stones,
-        });
+        if record_events {
+            observation.stock = Some(ObservedPlaceStock {
+                place_id,
+                food,
+                wood,
+                logs,
+                stones,
+            });
+        }
     }
 
-    let mut owned_cache;
-    let kcache = match cache {
-        Some(c) => {
-            if c.views_revision != memory.knowledge.revision {
-                c.views_seen.clear();
-                c.views_revision = memory.knowledge.revision;
-            }
-            c
-        }
-        None => {
-            owned_cache = KnowledgeCache::default();
-            owned_cache.views_revision = memory.knowledge.revision;
-            &mut owned_cache
-        }
-    };
+    if kcache.views_revision != memory.knowledge.revision {
+        kcache.views_seen.clear();
+        kcache.views_revision = memory.knowledge.revision;
+    }
 
     let view_key = (origin.x.0, origin.y.0, radius);
     let already_viewed = kcache.views_seen.contains(&view_key);
     let max_chunk = chunk_cells as i32 - 1;
     let total_chunks = chunk_cells * chunk_cells;
+    shared.added_triangles.clear();
 
-    if surveying && !already_viewed {
+    if surveying && !already_viewed && !memory.knowledge.all_chunks_done {
         let cy0 = 0.max((origin.y.0 - radius).div_euclid(chunk_cm));
         let cy1 = max_chunk.min((origin.y.0 + radius).div_euclid(chunk_cm));
         let cx0 = 0.max((origin.x.0 - radius).div_euclid(chunk_cm));
         let cx1 = max_chunk.min((origin.x.0 + radius).div_euclid(chunk_cm));
+        let use_row_mask = chunk_cells <= 64;
+        let span_mask = if use_row_mask {
+            let width = (cx1 - cx0 + 1) as u32;
+            let raw = if width >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            raw << (cx0 as u32)
+        } else {
+            0
+        };
 
         for cy in cy0..=cy1 {
+            if use_row_mask
+                && memory
+                    .knowledge
+                    .done_row_mask
+                    .as_ref()
+                    .is_some_and(|rows| (rows[cy as usize] & span_mask) == span_mask)
+            {
+                continue;
+            }
             for cx in cx0..=cx1 {
                 let chunk = (cy as usize) * chunk_cells + (cx as usize);
+                if use_row_mask
+                    && memory
+                        .knowledge
+                        .done_row_mask
+                        .as_ref()
+                        .is_some_and(|rows| (rows[cy as usize] & (1u64 << (cx as u32))) != 0)
+                {
+                    continue;
+                }
                 let banks_done = memory
                     .knowledge
                     .banks_known
                     .as_ref()
                     .is_some_and(|flags| flags[chunk] != 0);
                 if !banks_done {
-                    for &bank in &nav.bank_chunks[chunk] {
-                        if !memory.known_banks.contains(bank.id)
-                            && distance_sq(bank.point, origin) <= sq
-                        {
+                    let banks_slice = &nav.bank_chunks[chunk];
+                    let slots_slice = &nav.bank_chunk_slots[chunk];
+                    for (bi, &bank) in banks_slice.iter().enumerate() {
+                        let slot = slots_slice[bi] as usize;
+                        let known = memory.known_banks.contains_slot(slot)
+                            || memory.known_banks.contains(bank.id);
+                        if !known && distance_sq(bank.point, origin) <= sq {
                             let mut learned = bank;
                             learned.minute = minute;
-                            memory.learn_bank(learned);
-                            observation.banks.push(learned);
+                            memory.known_banks.learn_in(nav, learned);
+                            if record_events {
+                                observation.banks.push(learned);
+                            }
                         }
                     }
                 }
@@ -368,12 +527,14 @@ pub fn observe_at(
                 let dy = dy0.max(dy1);
                 let whole = ((dx * dx + dy * dy) as u64) <= sq;
 
+                let mut banks_now_done = banks_done;
                 if whole && !banks_done {
                     let flags = memory
                         .own_knowledge()
                         .banks_known
                         .get_or_insert_with(|| vec![0u8; total_chunks]);
                     flags[chunk] = 1;
+                    banks_now_done = true;
                 }
 
                 let chunk_done = memory
@@ -382,6 +543,20 @@ pub fn observe_at(
                     .as_ref()
                     .is_some_and(|flags| flags[chunk] != 0);
                 if chunk_done {
+                    if banks_now_done && use_row_mask {
+                        let km = memory.own_knowledge();
+                        let rows = km
+                            .done_row_mask
+                            .get_or_insert_with(|| vec![0u64; chunk_cells]);
+                        let bit = 1u64 << (cx as u32);
+                        if (rows[cy as usize] & bit) == 0 {
+                            rows[cy as usize] |= bit;
+                            km.done_chunk_count += 1;
+                            if km.done_chunk_count as usize == total_chunks {
+                                km.all_chunks_done = true;
+                            }
+                        }
+                    }
                     continue;
                 }
 
@@ -389,6 +564,7 @@ pub fn observe_at(
                 let mut complete = true;
                 let start = mesh.chunk_start[chunk] as usize;
                 let end = mesh.chunk_start[chunk + 1] as usize;
+                let added_before = shared.added_triangles.len();
                 for k in start..end {
                     let t = mesh.chunk_triangles[k] as usize;
                     if knows(&memory.knowledge, t) {
@@ -402,33 +578,50 @@ pub fn observe_at(
                         ((tx * tx + ty * ty) as u64) <= sq
                     };
                     if visible {
-                        learn_triangle(memory.own_knowledge(), t);
-                        observation.triangles.push(t);
+                        shared.added_triangles.push(t);
                     } else {
                         complete = false;
                     }
                 }
-                if complete {
-                    let flags = memory
-                        .own_knowledge()
-                        .fully_known
-                        .get_or_insert_with(|| vec![0u8; total_chunks]);
-                    flags[chunk] = 1;
+                if shared.added_triangles.len() > added_before || complete {
+                    let km = memory.own_knowledge();
+                    for &t in &shared.added_triangles[added_before..] {
+                        learn_triangle(km, t);
+                    }
+                    if complete {
+                        let flags = km
+                            .fully_known
+                            .get_or_insert_with(|| vec![0u8; total_chunks]);
+                        flags[chunk] = 1;
+                        if banks_now_done && use_row_mask {
+                            let rows = km
+                                .done_row_mask
+                                .get_or_insert_with(|| vec![0u64; chunk_cells]);
+                            let bit = 1u64 << (cx as u32);
+                            if (rows[cy as usize] & bit) == 0 {
+                                rows[cy as usize] |= bit;
+                                km.done_chunk_count += 1;
+                                if km.done_chunk_count as usize == total_chunks {
+                                    km.all_chunks_done = true;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    if !observation.triangles.is_empty() {
+    if !shared.added_triangles.is_empty() {
         memory.own_knowledge().revision += 1;
-        carry_components(nav, &memory.knowledge, kcache, &observation.triangles);
-        carry_pieces(
-            nav,
-            kcache,
-            memory.knowledge.revision,
-            &observation.triangles,
-        );
+        let added = std::mem::take(&mut shared.added_triangles);
+        carry_components_scratch(nav, &memory.knowledge, kcache, &added, shared);
+        carry_pieces(nav, kcache, memory.knowledge.revision, &added);
         kcache.views_revision = memory.knowledge.revision;
+        if record_events {
+            observation.triangles.extend_from_slice(&added);
+        }
+        shared.added_triangles = added;
     }
     if surveying {
         kcache.views_seen.insert(view_key);
@@ -457,17 +650,25 @@ pub fn observe_at(
         if !other.alive {
             continue;
         }
-        let point = position_at(ctx.routes, other.position, other.task, minute);
+        let point = match ctx.routes_map {
+            Some(m) => position_at_map(m, other.position, other.task, minute),
+            None => position_at(ctx.routes, other.position, other.task, minute),
+        };
         let d_sq = distance_sq(point, origin);
         if d_sq > sq {
             continue;
         }
-        observation.seen_people.push(SeenPerson {
-            id,
-            position: point,
-        });
+        if record_events {
+            observation.seen_people.push(SeenPerson {
+                id,
+                position: point,
+            });
+        }
         memory.seen_minute[id] = minute.0;
-        memory.met_position.insert(id, point);
+        if memory.met_position.len() <= id {
+            memory.met_position.resize(id + 1, None);
+        }
+        memory.met_position[id] = Some(point);
         if d_sq <= talk_sq {
             memory.met_minute[id] = minute.0;
             observation.people.push(id);
@@ -518,21 +719,34 @@ fn collect_axis_crossings(a: i32, b: i32, size: i32, out: &mut Vec<RationalT>) {
     }
 }
 
-/// Lists every chunk entered along `route` in traversal order with exact integer entry minute.
-pub fn chunks_of_route(nav: &NavMap, route: &Route) -> Vec<RouteChunkEntry> {
-    let mut result = Vec::new();
-    let mut seen = BTreeSet::new();
+/// Lists every chunk entered along `route` in traversal order into `result`, reusing `shared`.
+pub fn chunks_of_route_into(
+    nav: &NavMap,
+    route: &Route,
+    shared: &mut SharedNavScratch,
+    result: &mut Vec<RouteChunkEntry>,
+) {
+    result.clear();
+    let chunk_count = nav.chunk_cells * nav.chunk_cells;
+    let stamp = shared.next_chunk_stamp(chunk_count);
+    let seen = &mut shared.seen_chunk_stamp;
     let size = nav.chunk_cm.0;
     let cells = nav.chunk_cells as i32;
     let mut units = 0i128;
     let mut cuts = Vec::with_capacity(16);
 
-    let mut add = |x: i128, y: i128, den: i128, at: i128| {
+    let add = |x: i128,
+               y: i128,
+               den: i128,
+               at: i128,
+               seen: &mut [u32],
+               result: &mut Vec<RouteChunkEntry>| {
         let size_128 = i128::from(size);
         let cx = ((cells - 1) as i128).min(x.div_euclid(den * size_128).max(0));
         let cy = ((cells - 1) as i128).min(y.div_euclid(den * size_128).max(0));
         let chunk = (cy * i128::from(cells) + cx) as usize;
-        if seen.insert(chunk) {
+        if seen[chunk] != stamp {
+            seen[chunk] = stamp;
             result.push(RouteChunkEntry {
                 chunk,
                 minute: at.div_euclid(i128::from(TIME_UNITS_PER_MINUTE)) as i64,
@@ -541,6 +755,23 @@ pub fn chunks_of_route(nav: &NavMap, route: &Route) -> Vec<RouteChunkEntry> {
     };
 
     for seg in &route.segments {
+        let sx0 = seg.x0.div_euclid(size).clamp(0, cells - 1);
+        let sy0 = seg.y0.div_euclid(size).clamp(0, cells - 1);
+        let sx1 = seg.x1.div_euclid(size).clamp(0, cells - 1);
+        let sy1 = seg.y1.div_euclid(size).clamp(0, cells - 1);
+        if sx0 == sx1 && sy0 == sy1 {
+            // Fast path: entire segment lies within one chunk (no boundary crossings!).
+            let chunk = (sy0 * cells + sx0) as usize;
+            if seen[chunk] != stamp {
+                seen[chunk] = stamp;
+                result.push(RouteChunkEntry {
+                    chunk,
+                    minute: units.div_euclid(i128::from(TIME_UNITS_PER_MINUTE)) as i64,
+                });
+            }
+            units += i128::from(seg.time_units);
+            continue;
+        }
         let dx = i128::from(seg.x1) - i128::from(seg.x0);
         let dy = i128::from(seg.y1) - i128::from(seg.y0);
         let x0 = i128::from(seg.x0);
@@ -552,7 +783,6 @@ pub fn chunks_of_route(nav: &NavMap, route: &Route) -> Vec<RouteChunkEntry> {
         cuts.push(RationalT { num: 1, den: 1 });
         collect_axis_crossings(seg.x0, seg.x1, size, &mut cuts);
         collect_axis_crossings(seg.y0, seg.y1, size, &mut cuts);
-        // Insertion sort: segments typically cross only a handful of chunk boundaries.
         for i in 1..cuts.len() {
             let value = cuts[i];
             let mut j = i;
@@ -563,7 +793,7 @@ pub fn chunks_of_route(nav: &NavMap, route: &Route) -> Vec<RouteChunkEntry> {
             cuts[j] = value;
         }
 
-        add(x0, y0, 1, units);
+        add(x0, y0, 1, units, seen, result);
         for pair in cuts.windows(2) {
             let t0 = pair[0];
             let t1 = pair[1];
@@ -575,13 +805,64 @@ pub fn chunks_of_route(nav: &NavMap, route: &Route) -> Vec<RouteChunkEntry> {
                 y0 * mid_den + mid_num * dy,
                 mid_den,
                 at,
+                seen,
+                result,
             );
         }
         units += seg_units;
-        add(i128::from(seg.x1), i128::from(seg.y1), 1, units);
+        add(
+            i128::from(seg.x1),
+            i128::from(seg.y1),
+            1,
+            units,
+            seen,
+            result,
+        );
     }
+}
 
+/// Lists every chunk entered along `route` in traversal order using `shared`'s stamp buffer.
+pub fn chunks_of_route_scratch(
+    nav: &NavMap,
+    route: &Route,
+    shared: &mut SharedNavScratch,
+) -> Vec<RouteChunkEntry> {
+    let mut result = Vec::new();
+    chunks_of_route_into(nav, route, shared, &mut result);
     result
+}
+
+/// Lists every chunk entered along `route` in traversal order with exact integer entry minute.
+pub fn chunks_of_route(nav: &NavMap, route: &Route) -> Vec<RouteChunkEntry> {
+    let mut scratch = SharedNavScratch::default();
+    chunks_of_route_scratch(nav, route, &mut scratch)
+}
+
+/// Schedules chunk-entry arrival wake-ups reusing `shared`'s chunk stamp and entry buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn schedule_arrivals_scratch(
+    queue: &mut WakeQueue,
+    nav: &NavMap,
+    people_index: &PeopleIndex,
+    people: &[PersonPresence<'_>],
+    walker_id: usize,
+    route_id: Option<usize>,
+    route: &Route,
+    start_minute: Minute,
+    shared: &mut SharedNavScratch,
+) {
+    let mut entries = std::mem::take(&mut shared.route_entries);
+    chunks_of_route_into(nav, route, shared, &mut entries);
+    schedule_arrivals_from_entries(
+        queue,
+        people_index,
+        people,
+        walker_id,
+        route_id,
+        &entries,
+        start_minute,
+    );
+    shared.route_entries = entries;
 }
 
 /// Schedules chunk-entry arrival wake-ups for `walker_id` and non-sleeping (or urgently thirsty
@@ -598,6 +879,26 @@ pub fn schedule_arrivals(
     start_minute: Minute,
 ) {
     let entries = chunks_of_route(nav, route);
+    schedule_arrivals_from_entries(
+        queue,
+        people_index,
+        people,
+        walker_id,
+        route_id,
+        &entries,
+        start_minute,
+    );
+}
+
+fn schedule_arrivals_from_entries(
+    queue: &mut WakeQueue,
+    people_index: &PeopleIndex,
+    people: &[PersonPresence<'_>],
+    walker_id: usize,
+    route_id: Option<usize>,
+    entries: &[RouteChunkEntry],
+    start_minute: Minute,
+) {
     let Some((_, rest)) = entries.split_first() else {
         return;
     };
@@ -656,7 +957,7 @@ pub fn survey_violation(
 mod tests {
     use super::*;
     use crate::nature::{BodyDraw, Personality, Sex, derive_nature};
-    use crate::places::{PlaceTable, build_places};
+    use crate::places::{PlaceStocks, PlaceTable, build_places};
     use crate::routes::{build_nav, known_route};
     use crate::tasks::{ActionReason, StartTaskParams, TaskActor, Warmth, start_task};
     use crate::terrain::generate_terrain;
@@ -899,11 +1200,14 @@ mod tests {
             nav: &world.nav,
             places: &world.places,
             place_index: &world.place_index,
-            stocks: &world.stocks,
+            food_stock: &world.stocks.food_stock,
+            wood_stock: &world.stocks.wood_stock,
+            log_stock: &world.stocks.log_stock,
             stone_stock: &world.stone_stock,
             people_index: &index,
             people: &[],
             routes: &[],
+            routes_map: None,
             groups: &[],
         };
         let obs = observe_at(&ctx, &mut memory, p0, Minute(1), None);
@@ -928,11 +1232,14 @@ mod tests {
             nav: &world.nav,
             places: &world.places,
             place_index: &world.place_index,
-            stocks: &world.stocks,
+            food_stock: &world.stocks.food_stock,
+            wood_stock: &world.stocks.wood_stock,
+            log_stock: &world.stocks.log_stock,
             stone_stock: &world.stone_stock,
             people_index: &index,
             people: &[],
             routes: &[],
+            routes_map: None,
             groups: &[],
         };
         let _ = observe_at(&ctx, &mut memory, origin, Minute(0), None);
@@ -1039,11 +1346,14 @@ mod tests {
             nav: &world.nav,
             places: &world.places,
             place_index: &world.place_index,
-            stocks: &world.stocks,
+            food_stock: &world.stocks.food_stock,
+            wood_stock: &world.stocks.wood_stock,
+            log_stock: &world.stocks.log_stock,
             stone_stock: &world.stone_stock,
             people_index: &index,
             people: &[],
             routes: &[],
+            routes_map: None,
             groups: &[],
         };
         assert!(observe_at(&ctx, &mut memory, home, Minute(0), Some(&mut kcache)).surveyed);

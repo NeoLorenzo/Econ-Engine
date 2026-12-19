@@ -1,6 +1,8 @@
 //! Closed-form lazy energy and hydration integration plus threshold crossings
 //! ported from `archive/ts-browser-life19:src/valley/body.ts`.
 
+use std::collections::BTreeMap;
+
 use crate::config::ValleyConfig;
 use crate::tasks::{TaskKind, TaskRecord};
 use crate::units::{Kcal, Kg, MINUTES_PER_DAY, Minute, Ml};
@@ -114,7 +116,11 @@ pub const fn new_hydration(config: &ValleyConfig) -> Hydration {
 }
 
 #[inline]
-fn integral(task: &TaskRecord, minute: Minute, routes: Option<&[BodyRoute]>) -> (i128, i128) {
+fn integral_with<'a>(
+    task: &TaskRecord,
+    minute: Minute,
+    lookup: impl Fn(usize) -> Option<&'a BodyRoute>,
+) -> (i128, i128) {
     let clamped_end = minute.min(task.end_minute);
     let elapsed_min = (clamped_end.0 - task.start_minute.0).max(0);
     let mut left = i128::from(elapsed_min) * i128::from(TIME_UNITS_PER_MINUTE);
@@ -134,7 +140,7 @@ fn integral(task: &TaskRecord, minute: Minute, routes: Option<&[BodyRoute]>) -> 
     if task.kind == TaskKind::Walk {
         let route = task
             .route_id
-            .and_then(|id| routes.and_then(|list| list.get(id)))
+            .and_then(lookup)
             .expect("a walking body requires its recorded route");
         for segment in &route.segments {
             let take = left.min(i128::from(segment.time_units));
@@ -191,11 +197,16 @@ fn integral(task: &TaskRecord, minute: Minute, routes: Option<&[BodyRoute]>) -> 
     (energy, activity)
 }
 
-/// Evaluates exact energy reserve and remainders at `minute` in closed form.
-pub fn energy_at(task: &TaskRecord, minute: Minute, routes: Option<&[BodyRoute]>) -> EnergyState {
+/// Evaluates exact energy reserve and remainders at `minute` in closed form using a lookup closure.
+#[inline]
+fn energy_at_with<'a>(
+    task: &TaskRecord,
+    minute: Minute,
+    lookup: impl Fn(usize) -> Option<&'a BodyRoute>,
+) -> EnergyState {
     let time_units = i128::from(TIME_UNITS_PER_MINUTE);
     let unit = 60 * time_units;
-    let (energy, _) = integral(task, minute, routes);
+    let (energy, _) = integral_with(task, minute, lookup);
     let owed = i128::from(task.start_energy_remainder) * time_units
         + i128::from(task.start_energy_time_remainder)
         + energy;
@@ -209,14 +220,32 @@ pub fn energy_at(task: &TaskRecord, minute: Minute, routes: Option<&[BodyRoute]>
     }
 }
 
-/// Evaluates exact water deficit, loss, intake, and remainders at `minute` in closed form.
-pub fn water_at(task: &TaskRecord, minute: Minute, routes: Option<&[BodyRoute]>) -> WaterState {
+/// Evaluates exact energy reserve and remainders at `minute` in closed form.
+pub fn energy_at(task: &TaskRecord, minute: Minute, routes: Option<&[BodyRoute]>) -> EnergyState {
+    energy_at_with(task, minute, |id| routes.and_then(|list| list.get(id)))
+}
+
+/// Evaluates exact energy reserve and remainders at `minute` against a sparse active route map.
+pub fn energy_at_map(
+    task: &TaskRecord,
+    minute: Minute,
+    routes: Option<&BTreeMap<usize, BodyRoute>>,
+) -> EnergyState {
+    energy_at_with(task, minute, |id| routes.and_then(|map| map.get(&id)))
+}
+
+#[inline]
+fn water_at_with<'a>(
+    task: &TaskRecord,
+    minute: Minute,
+    lookup: impl Fn(usize) -> Option<&'a BodyRoute>,
+) -> WaterState {
     let time_units = i128::from(TIME_UNITS_PER_MINUTE);
     let unit = 60 * time_units;
     let elapsed = (minute.min(task.end_minute).0 - task.start_minute.0).max(0);
     let base = i128::from(task.start_water_remainder)
         + i128::from(elapsed) * i128::from(task.water_base_ml_per_day.0);
-    let (_, raw_activity) = integral(task, minute, routes);
+    let (_, raw_activity) = integral_with(task, minute, lookup);
     let activity = i128::from(task.start_water_activity_remainder) * time_units
         + i128::from(task.start_water_time_remainder)
         + raw_activity;
@@ -238,53 +267,64 @@ pub fn water_at(task: &TaskRecord, minute: Minute, routes: Option<&[BodyRoute]>)
     }
 }
 
-type CrossingCheck = (
-    Crossing,
-    fn(&ValleyConfig, WaterThresholds, &TaskRecord, Minute, Option<&[BodyRoute]>) -> bool,
-);
+/// Evaluates exact water deficit, loss, intake, and remainders at `minute` in closed form.
+pub fn water_at(task: &TaskRecord, minute: Minute, routes: Option<&[BodyRoute]>) -> WaterState {
+    water_at_with(task, minute, |id| routes.and_then(|list| list.get(id)))
+}
 
-/// Finds the earliest minute inside `(start_minute, end_minute]` where a body threshold crosses.
-pub fn first_threshold_minute(
+/// Evaluates exact water deficit, loss, intake, and remainders at `minute` against a sparse active route map.
+pub fn water_at_map(
+    task: &TaskRecord,
+    minute: Minute,
+    routes: Option<&BTreeMap<usize, BodyRoute>>,
+) -> WaterState {
+    water_at_with(task, minute, |id| routes.and_then(|map| map.get(&id)))
+}
+
+fn first_threshold_minute_with<'a>(
     config: &ValleyConfig,
     task: &TaskRecord,
-    routes: Option<&[BodyRoute]>,
+    lookup: impl Fn(usize) -> Option<&'a BodyRoute> + Copy,
 ) -> Option<ThresholdCrossing> {
     let water = water_thresholds_ref(config);
-    let mut checks: Vec<CrossingCheck> = vec![
-        (Crossing::FatalEnergy, |_, _, t, m, r| {
-            energy_at(t, m, r).kcal <= Kcal::ZERO
-        }),
-        (Crossing::FatalWater, |_, w, t, m, r| {
-            water_at(t, m, r).ml >= w.fatal
-        }),
-        (Crossing::Severe, |_, w, t, m, r| {
-            water_at(t, m, r).ml >= w.urgent
-        }),
-    ];
-    if task.kind != TaskKind::Sleep {
-        checks.push((Crossing::Hungry, |c, _, t, m, r| {
-            energy_at(t, m, r).kcal < c.hungry_below_kcal
-        }));
-        checks.push((Crossing::Thirsty, |_, w, t, m, r| {
-            water_at(t, m, r).ml >= w.thirsty
-        }));
-    }
+    let crossed = |name: Crossing, m: Minute| -> bool {
+        match name {
+            Crossing::FatalEnergy => energy_at_with(task, m, lookup).kcal <= Kcal::ZERO,
+            Crossing::FatalWater => water_at_with(task, m, lookup).ml >= water.fatal,
+            Crossing::Severe => water_at_with(task, m, lookup).ml >= water.urgent,
+            Crossing::Hungry => energy_at_with(task, m, lookup).kcal < config.hungry_below_kcal,
+            Crossing::Thirsty => water_at_with(task, m, lookup).ml >= water.thirsty,
+        }
+    };
+    let candidates: &[Crossing] = if task.kind != TaskKind::Sleep {
+        &[
+            Crossing::FatalEnergy,
+            Crossing::FatalWater,
+            Crossing::Severe,
+            Crossing::Hungry,
+            Crossing::Thirsty,
+        ]
+    } else {
+        &[
+            Crossing::FatalEnergy,
+            Crossing::FatalWater,
+            Crossing::Severe,
+        ]
+    };
 
     let mut first: Option<Minute> = None;
     let mut crossing = Crossing::Hungry;
     let mut causes = Vec::new();
 
-    for (name, crossed) in checks {
-        if crossed(config, water, task, task.start_minute, routes)
-            || !crossed(config, water, task, task.end_minute, routes)
-        {
+    for &name in candidates {
+        if crossed(name, task.start_minute) || !crossed(name, task.end_minute) {
             continue;
         }
         let mut low = task.start_minute.0 + 1;
         let mut high = task.end_minute.0;
         while low < high {
             let mid = low + (high - low) / 2;
-            if crossed(config, water, task, Minute(mid), routes) {
+            if crossed(name, Minute(mid)) {
                 high = mid;
             } else {
                 low = mid + 1;
@@ -306,6 +346,25 @@ pub fn first_threshold_minute(
         crossing,
         causes,
     })
+}
+
+/// Finds the earliest minute inside `(start_minute, end_minute]` where a body threshold crosses.
+pub fn first_threshold_minute(
+    config: &ValleyConfig,
+    task: &TaskRecord,
+    routes: Option<&[BodyRoute]>,
+) -> Option<ThresholdCrossing> {
+    first_threshold_minute_with(config, task, |id| routes.and_then(|list| list.get(id)))
+}
+
+/// Finds the earliest minute inside `(start_minute, end_minute]` where a body threshold crosses,
+/// backed by a sparse active route map.
+pub fn first_threshold_minute_map(
+    config: &ValleyConfig,
+    task: &TaskRecord,
+    routes: Option<&BTreeMap<usize, BodyRoute>>,
+) -> Option<ThresholdCrossing> {
+    first_threshold_minute_with(config, task, |id| routes.and_then(|map| map.get(&id)))
 }
 
 #[cfg(test)]

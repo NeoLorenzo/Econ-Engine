@@ -84,14 +84,16 @@ impl PartialOrd for WakeEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HeapSlot {
     entry: WakeEntry,
-    cancelled: bool,
+    generation: u32,
 }
 
-/// Binary min-heap with lazy cancellation and automatic compaction.
+/// Binary min-heap with O(1) per-`(person_id, kind)` generation cancellation and automatic compaction.
 #[derive(Debug, Clone, Default)]
 pub struct WakeQueue {
     heap: Vec<HeapSlot>,
     cancelled: usize,
+    person_gen: Vec<[u32; 5]>,
+    live_by_person: Vec<[u32; 5]>,
 }
 
 impl WakeQueue {
@@ -99,7 +101,29 @@ impl WakeQueue {
         Self {
             heap: Vec::new(),
             cancelled: 0,
+            person_gen: Vec::new(),
+            live_by_person: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn ensure_person(&mut self, id: usize) {
+        if self.person_gen.len() <= id {
+            self.person_gen.resize(id + 1, [0; 5]);
+            self.live_by_person.resize(id + 1, [0; 5]);
+        }
+    }
+
+    #[inline]
+    fn is_live(&self, slot: &HeapSlot) -> bool {
+        if slot.entry.phase != WakePhase::Person {
+            return true;
+        }
+        let id = slot.entry.id as usize;
+        let k = slot.entry.kind as usize;
+        self.person_gen
+            .get(id)
+            .is_some_and(|gens| gens[k] == slot.generation)
     }
 
     #[inline]
@@ -118,10 +142,16 @@ impl WakeQueue {
             "wake-ups require non-negative minutes, got {}",
             entry.minute
         );
-        let slot = HeapSlot {
-            entry,
-            cancelled: false,
+        let generation = if entry.phase == WakePhase::Person {
+            let id = entry.id as usize;
+            let k = entry.kind as usize;
+            self.ensure_person(id);
+            self.live_by_person[id][k] += 1;
+            self.person_gen[id][k]
+        } else {
+            0
         };
+        let slot = HeapSlot { entry, generation };
         let mut index = self.heap.len();
         self.heap.push(slot);
         while index > 0 {
@@ -133,11 +163,14 @@ impl WakeQueue {
             index = parent;
         }
         self.heap[index] = slot;
+        if self.cancelled > 64 && self.cancelled * 2 > self.heap.len() {
+            self.compact();
+        }
     }
 
     pub fn peek(&mut self) -> Option<WakeEntry> {
         while let Some(top) = self.heap.first() {
-            if !top.cancelled {
+            if self.is_live(top) {
                 return Some(top.entry);
             }
             self.cancelled -= 1;
@@ -148,23 +181,34 @@ impl WakeQueue {
 
     pub fn pop(&mut self) -> Option<WakeEntry> {
         self.peek()?;
-        Some(self.remove_first().entry)
+        let slot = self.remove_first();
+        if slot.entry.phase == WakePhase::Person {
+            let id = slot.entry.id as usize;
+            let k = slot.entry.kind as usize;
+            self.live_by_person[id][k] -= 1;
+        }
+        Some(slot.entry)
     }
 
-    /// Cancels all live person wake-ups for `id` (optionally restricted to `kind`).
+    /// Cancels all live person wake-ups for `id` (optionally restricted to `kind`) in O(1).
     pub fn cancel_person(&mut self, id: u32, kind: Option<WakeKind>) {
-        for slot in &mut self.heap {
-            if !slot.cancelled
-                && slot.entry.phase == WakePhase::Person
-                && slot.entry.id == id
-                && kind.is_none_or(|k| slot.entry.kind == k)
-            {
-                slot.cancelled = true;
-                self.cancelled += 1;
+        let pid = id as usize;
+        if pid < self.person_gen.len() {
+            let (start, end) = match kind {
+                Some(k) => (k as usize, k as usize + 1),
+                None => (0, 5),
+            };
+            for k in start..end {
+                let live = self.live_by_person[pid][k];
+                if live > 0 {
+                    self.person_gen[pid][k] = self.person_gen[pid][k].wrapping_add(1);
+                    self.cancelled += live as usize;
+                    self.live_by_person[pid][k] = 0;
+                }
             }
-        }
-        if self.cancelled * 2 > self.heap.len() {
-            self.compact();
+            if self.cancelled > 64 && self.cancelled * 2 > self.heap.len() {
+                self.compact();
+            }
         }
     }
 
@@ -174,7 +218,7 @@ impl WakeQueue {
             .heap
             .iter()
             .filter(|slot| {
-                !slot.cancelled && slot.entry.phase == WakePhase::Person && slot.entry.id == id
+                self.is_live(slot) && slot.entry.phase == WakePhase::Person && slot.entry.id == id
             })
             .map(|slot| slot.entry)
             .collect();
@@ -183,13 +227,17 @@ impl WakeQueue {
     }
 
     fn compact(&mut self) {
-        let kept: Vec<WakeEntry> = self
-            .heap
-            .drain(..)
-            .filter(|slot| !slot.cancelled)
-            .map(|slot| slot.entry)
-            .collect();
+        let mut kept = Vec::with_capacity(self.heap.len() - self.cancelled);
+        for slot in self.heap.drain(..) {
+            if slot.entry.phase != WakePhase::Person
+                || self.person_gen[slot.entry.id as usize][slot.entry.kind as usize]
+                    == slot.generation
+            {
+                kept.push(slot.entry);
+            }
+        }
         self.cancelled = 0;
+        self.live_by_person.fill([0; 5]);
         for entry in kept {
             self.schedule(entry);
         }

@@ -166,6 +166,28 @@ pub struct Terrain {
     pub tunnel_valleys: Vec<TunnelValley>,
 }
 
+impl Terrain {
+    /// Empty placeholder terrain used after simulation navigation and renderer backgrounds are built.
+    pub fn empty() -> Self {
+        Self {
+            water: crate::water::WaterGrid::empty(),
+            cell_cm: Cm(0),
+            cells: 0,
+            height: Vec::new(),
+            ground: Vec::new(),
+            flow_directions: Vec::new(),
+            flow_columns: 0,
+            zones: Vec::new(),
+            moraines: Vec::new(),
+            drumlins: Vec::new(),
+            kames: Vec::new(),
+            hummocks: Vec::new(),
+            kettles: Vec::new(),
+            tunnel_valleys: Vec::new(),
+        }
+    }
+}
+
 /// Failure when terrain landforms cannot be generated for a configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerrainError(pub String);

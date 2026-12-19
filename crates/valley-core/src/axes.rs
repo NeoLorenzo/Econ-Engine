@@ -401,12 +401,37 @@ pub const fn sale_price(ask: i64, worth: i64) -> i64 {
     (ask + worth).div_euclid(2)
 }
 
-/// Rules 7 to 10 for choosing hut/axe work for a member with no higher-priority need.
-pub fn plan_hut(
+/// Borrowed projection for zero-allocation `plan_hut_ref` inside `local_view_of`.
+pub struct AxeActorRef<'a> {
+    pub position: PointCm,
+    pub hearth: PointCm,
+    pub group_id: Option<usize>,
+    pub hut_id: Option<usize>,
+    pub parent_huts: &'a [(Option<usize>, PointCm)],
+    pub nature: &'a PersonNature,
+    pub known: u32,
+    pub proficiency: &'a [i32],
+    pub stone: i32,
+    pub wood: Kg,
+    pub axe: Option<Axe>,
+    pub making: Option<AxeMaking>,
+    pub promised: bool,
+    pub heard_ask: Option<HeardAsk>,
+    pub carried: &'a [FoodLot],
+    pub known_places: &'a [i64],
+    pub place_stock: &'a [i32],
+    pub place_logs: &'a [i32],
+}
+
+/// Rules 7 to 10 for choosing hut/axe work using borrowed slices (zero heap cloning).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_hut_ref(
     config: &ValleyConfig,
     places: &PlaceTable,
+    wood_stand_ids: Option<&[u32]>,
+    outcrop_ids: Option<&[u32]>,
     huts: &[Hut],
-    actor: &AxeActor,
+    actor: &AxeActorRef<'_>,
     minute: Minute,
     walk_speed_cm_s: i32,
 ) -> Option<HutPlan> {
@@ -416,7 +441,7 @@ pub fn plan_hut(
         actor.group_id,
         actor.hut_id,
         actor.hearth,
-        &actor.parent_huts,
+        actor.parent_huts,
     );
     if let Some(making) = actor.making {
         return if !making.practice || (need_logs && actor.axe.is_none()) {
@@ -431,44 +456,64 @@ pub fn plan_hut(
         - i128::from(actor.nature.dusk_margin_minutes.0)
         - i128::from(minute_of_day(minute));
 
+    let eval_id = |id: usize,
+                   target_kind: PlaceKind,
+                   fallen: bool,
+                   best: &mut Option<usize>,
+                   best_dist: &mut i32| {
+        if actor.known_places[id] < 0 || places.kind[id] != target_kind {
+            return;
+        }
+        let remembered = if target_kind == PlaceKind::WoodStand {
+            actor.place_logs[id]
+        } else {
+            actor.place_stock[id]
+        };
+        let amount = if remembered < 0 {
+            if target_kind == PlaceKind::WoodStand {
+                config.stand_logs
+            } else {
+                config.outcrop_stones
+            }
+        } else {
+            remembered
+        };
+        if amount <= 0
+            || (target_kind == PlaceKind::WoodStand && (amount < config.stand_logs) != fallen)
+        {
+            return;
+        }
+        let point = PointCm::new(
+            crate::units::Cm(places.x[id]),
+            crate::units::Cm(places.y[id]),
+        );
+        let cm = distance(actor.position, point).0;
+        if cm >= *best_dist {
+            return;
+        }
+        let total_cm = i128::from(cm) + i128::from(distance(point, actor.hearth).0);
+        if total_cm > (remaining_min - 1) * speed_per_min {
+            return;
+        }
+        *best = Some(id);
+        *best_dist = cm;
+    };
+
     let nearest = |target_kind: PlaceKind, fallen: bool| -> Option<usize> {
         let mut best: Option<usize> = None;
         let mut best_dist = i32::MAX;
-        for id in 0..places.count {
-            if actor.known_places[id] < 0 || places.kind[id] != target_kind {
-                continue;
+        let subset = if target_kind == PlaceKind::WoodStand {
+            wood_stand_ids
+        } else {
+            outcrop_ids
+        };
+        if let Some(ids) = subset {
+            for &id in ids {
+                eval_id(id as usize, target_kind, fallen, &mut best, &mut best_dist);
             }
-            let remembered = if target_kind == PlaceKind::WoodStand {
-                actor.place_logs[id]
-            } else {
-                actor.place_stock[id]
-            };
-            let amount = if remembered < 0 {
-                if target_kind == PlaceKind::WoodStand {
-                    config.stand_logs
-                } else {
-                    config.outcrop_stones
-                }
-            } else {
-                remembered
-            };
-            if amount <= 0
-                || (target_kind == PlaceKind::WoodStand && (amount < config.stand_logs) != fallen)
-            {
-                continue;
-            }
-            let point = PointCm::new(
-                crate::units::Cm(places.x[id]),
-                crate::units::Cm(places.y[id]),
-            );
-            let cm = distance(actor.position, point).0;
-            let total_cm = i128::from(cm) + i128::from(distance(point, actor.hearth).0);
-            if total_cm > (remaining_min - 1) * speed_per_min {
-                continue;
-            }
-            if cm < best_dist {
-                best = Some(id);
-                best_dist = cm;
+        } else {
+            for id in 0..places.count {
+                eval_id(id, target_kind, fallen, &mut best, &mut best_dist);
             }
         }
         best
@@ -483,16 +528,30 @@ pub fn plan_hut(
     }
 
     let lacks_axe = need_logs && actor.axe.is_none();
-    if lacks_axe && let Some(ask) = usable_ask(config, actor, minute) {
-        if !ask.ready {
-            return Some(HutPlan::AwaitAxe);
+    if lacks_axe
+        && let Some(heard) = actor.heard_ask
+        && config.axe_trade
+        && minute.0 - heard.minute.0 <= 60 * i64::from(config.terms_memory_hours)
+    {
+        let technique = best_technique(config, actor.known, actor.proficiency, 0);
+        let ask = i128::from(ask_for(config, actor.nature, actor.proficiency, technique));
+        let expected = i128::from(expected_logs(
+            config,
+            technique,
+            actor.proficiency[technique],
+        ));
+        let worth = ((ask * i128::from(heard.logs)).div_euclid(expected)) as i64;
+        if worth > heard.price {
+            if !heard.ready {
+                return Some(HutPlan::AwaitAxe);
+            }
+            let price = sale_price(heard.price, worth);
+            return Some(if carried_kcal(actor.carried) < price {
+                HutPlan::BuyFood
+            } else {
+                HutPlan::AwaitSale
+            });
         }
-        let price = sale_price(ask.price, worth_to(config, actor, ask.logs));
-        return Some(if carried_kcal(&actor.carried) < price {
-            HutPlan::BuyFood
-        } else {
-            HutPlan::AwaitSale
-        });
     }
 
     if !lacks_axe && !actor.promised {
@@ -502,6 +561,46 @@ pub fn plan_hut(
         return nearest(PlaceKind::StoneOutcrop, false).map(|stone_id| HutPlan::Stone { stone_id });
     }
     (actor.wood.0 >= config.axe_wood.0).then_some(HutPlan::Make)
+}
+
+/// Rules 7 to 10 for choosing hut/axe work for a member with no higher-priority need.
+pub fn plan_hut(
+    config: &ValleyConfig,
+    places: &PlaceTable,
+    huts: &[Hut],
+    actor: &AxeActor,
+    minute: Minute,
+    walk_speed_cm_s: i32,
+) -> Option<HutPlan> {
+    plan_hut_ref(
+        config,
+        places,
+        None,
+        None,
+        huts,
+        &AxeActorRef {
+            position: actor.position,
+            hearth: actor.hearth,
+            group_id: actor.group_id,
+            hut_id: actor.hut_id,
+            parent_huts: &actor.parent_huts,
+            nature: &actor.nature,
+            known: actor.known,
+            proficiency: &actor.proficiency,
+            stone: actor.stone,
+            wood: actor.wood,
+            axe: actor.axe,
+            making: actor.making,
+            promised: actor.promised,
+            heard_ask: actor.heard_ask,
+            carried: &actor.carried,
+            known_places: &actor.known_places,
+            place_stock: &actor.place_stock,
+            place_logs: &actor.place_logs,
+        },
+        minute,
+        walk_speed_cm_s,
+    )
 }
 
 /// Round-trip walking seconds to fetch a stone from the nearest known non-empty outcrop.

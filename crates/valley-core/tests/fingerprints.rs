@@ -14,7 +14,8 @@
 
 use valley_core::config::{TraitRule, ValleyConfig};
 use valley_core::engine::{
-    ValleyDigest, advance_valley, clone_valley, create_valley, valley_digest,
+    ValleyDigest, ValleyWorkspace, advance_valley_with_cache, clone_valley, create_valley,
+    valley_digest,
 };
 use valley_core::invariants::{check_interval_invariants, check_valley_invariants};
 use valley_core::stores::store_kcal;
@@ -123,18 +124,19 @@ fn run_scenario(
         "initial invariants failed for {kind:?} seed={seed} dpy={days_per_year}"
     );
 
+    let mut workspace = ValleyWorkspace::for_valley(&state);
     for day in 1..=days {
         let target = Minute(day * MINUTES_PER_DAY);
         if check_every_day {
             let before = clone_valley(&state);
-            advance_valley(&mut state, target);
+            advance_valley_with_cache(&mut state, target, &mut workspace);
             assert_eq!(
                 check_interval_invariants(&before, &state),
                 Ok(()),
                 "interval invariants failed on day {day} for {kind:?} seed={seed} dpy={days_per_year}"
             );
         } else {
-            advance_valley(&mut state, target);
+            advance_valley_with_cache(&mut state, target, &mut workspace);
         }
     }
     if !check_every_day {

@@ -7,9 +7,9 @@ use std::sync::Arc;
 use crate::axes::{
     Axe, AxeActor, AxeBook, AxeDayTotals, AxeMaking, AxeTotals, AxeWorldTotals, BrokeEvent,
     CutEvent, DismantledEvent, HeardAsk, LearntEvent, MadeEvent, PromiseEvent, SaleEvent,
-    WornEvent, plan_hut,
+    WornEvent,
 };
-use crate::body::{BodyRoute, energy_at, water_at};
+use crate::body::{BodyRoute, energy_at_map, water_at_map};
 use crate::calendar::{day_of, minute_of_day, year_of};
 use crate::clock::{WakeKind, WakePhase, WakeQueue};
 use crate::config::ValleyConfig;
@@ -30,11 +30,11 @@ use crate::layout::{
 use crate::lifecycle::{BornEvent, ConceivedEvent, NewPersonParams, new_person, person_skills};
 use crate::nature::{PersonNature, SexMetrics, founder_metrics};
 use crate::nursing::{FedEvent, milk_only};
-use crate::perception::{
-    ObservationEvent, PeopleIndex, PersonMemory, PersonPresence, reindex_people,
-};
+use crate::perception::{ObservationEvent, PeopleIndex, PersonMemory, PersonPresence};
 use crate::places::{Harvest, PlaceStocks, harvest_of, regrow_places};
-use crate::routes::{NavMap, Route, chunk_of, nav_from_layout};
+use crate::routes::{
+    KnowledgeCache, NavMap, Route, SharedNavScratch, chunk_of, nav_from_layout_take,
+};
 use crate::skills::{
     DerivedSkills, IdeaEvent, SkillState, SkillsEvent, TaskSeconds, founder_skills,
 };
@@ -48,9 +48,9 @@ use crate::ties::{
 use crate::trade::{HeardTerms, QuoteEvent, SwapEvent, SwapTotals, TraderState};
 use crate::units::{Kcal, Kg, MINUTES_PER_DAY, Minute, Ml, PointCm};
 use crate::view::PlaceKind;
-use crate::wake::{arrival, dependent_children_of, person_wake_cached};
+use crate::wake::{arrival, dependent_children_of, person_wake_with_workspace};
 use crate::ways::{WalkPlan, WayMemory};
-use crate::world::world_wake_cached;
+use crate::world::world_wake_with_workspace;
 
 /// The observer keeps the last 3 days of events; experiments read daily summaries instead.
 pub const EVENT_HISTORY_DAYS: usize = 3;
@@ -860,13 +860,20 @@ pub struct ValleyState {
     pub nav: Arc<NavMap>,
     /// Precomputed place ground heights (immutable per layout).
     pub place_heights: Arc<Vec<i32>>,
+    /// Precomputed lowest walkable triangle holding each place (`-1` if none).
+    pub place_triangles: Arc<Vec<i32>>,
     /// Precomputed 24×24 food place grid (immutable per layout).
     pub food_grid: Arc<PlaceGrid>,
+    /// Precomputed indices of wood stands and stone outcrops for fast `plan_hut_ref`.
+    pub wood_stand_ids: Arc<Vec<u32>>,
+    pub outcrop_ids: Arc<Vec<u32>>,
     pub minute: Minute,
     pub queue: WakeQueue,
-    pub routes: Vec<Route>,
-    pub body_routes: Vec<BodyRoute>,
-    pub route_paths: Vec<RoutePath>,
+    pub routes: BTreeMap<usize, Route>,
+    pub body_routes: BTreeMap<usize, BodyRoute>,
+    pub route_paths: BTreeMap<usize, RoutePath>,
+    /// Monotonic route ID counter so active maps stay tiny (~40 entries) with zero unbounded growth.
+    pub next_route_id: usize,
     pub people_index: PeopleIndex,
     pub last_interval: Vec<ValleyEvent>,
     pub water_withdrawals: BTreeMap<i32, i64>,
@@ -906,7 +913,11 @@ impl ValleyState {
     }
 
     pub(crate) fn parent_huts(&self, id: usize) -> Vec<(Option<usize>, PointCm)> {
-        parents_at_hearth(&self.foragers, &self.foragers[id])
+        let p = &self.foragers[id];
+        if p.mother_id.is_none() && p.father_id.is_none() {
+            return Vec::new();
+        }
+        parents_at_hearth(&self.foragers, p)
             .into_iter()
             .map(|pid| (self.foragers[pid].hut_id, self.foragers[pid].hearth))
             .collect()
@@ -1065,79 +1076,102 @@ impl ValleyState {
         let parent_huts = self.parent_huts(id);
         let (hut_plan, hut_plan_with_spare) =
             if person.group_id.is_some() && person.nature.work_per_mille.0 >= 1_000 {
-                let actor = person.axe_actor(parent_huts.clone());
-                let hut_plan = if !self.hut_whole(id) {
-                    plan_hut(
-                        &self.config,
-                        &self.layout.places,
-                        &self.huts,
-                        &actor,
-                        minute,
-                        speed,
-                    )
+                let is_whole = self.hut_whole(id);
+                let has_spare_only = person.axe.is_none() && person.spare_axe.is_some();
+                if is_whole && !person.promised && !has_spare_only {
+                    (None, None)
                 } else {
-                    let mut a = actor.clone();
-                    a.hut_id = person.hut_id;
-                    if a.promised {
-                        plan_hut(
+                    let hut_ref = crate::axes::AxeActorRef {
+                        position: person.position,
+                        hearth: person.hearth,
+                        group_id: person.group_id,
+                        hut_id: if !is_whole { None } else { person.hut_id },
+                        parent_huts: &parent_huts,
+                        nature: &person.nature,
+                        known: person.known,
+                        proficiency: &person.skills.proficiency,
+                        stone: person.stone,
+                        wood: person.wood,
+                        axe: person.axe,
+                        making: person.making,
+                        promised: person.promised,
+                        heard_ask: person.heard_ask,
+                        carried: &person.carried,
+                        known_places: &person.memory.known_places,
+                        place_stock: &person.memory.place_stock,
+                        place_logs: &person.memory.place_logs,
+                    };
+                    let hut_plan = if !is_whole || person.promised {
+                        crate::axes::plan_hut_ref(
                             &self.config,
                             &self.layout.places,
+                            Some(&self.wood_stand_ids),
+                            Some(&self.outcrop_ids),
                             &self.huts,
-                            &a,
+                            &hut_ref,
                             minute,
                             speed,
                         )
                     } else {
                         None
-                    }
-                };
-                let hut_plan_with_spare = if person.axe.is_none() && person.spare_axe.is_some() {
-                    let mut a = actor;
-                    a.axe = a.spare_axe.take();
-                    if !self.hut_whole(id) || a.promised {
-                        plan_hut(
-                            &self.config,
-                            &self.layout.places,
-                            &self.huts,
-                            &a,
-                            minute,
-                            speed,
-                        )
+                    };
+                    let hut_plan_with_spare = if has_spare_only {
+                        let spare_ref = crate::axes::AxeActorRef {
+                            axe: person.spare_axe,
+                            ..hut_ref
+                        };
+                        if !is_whole || spare_ref.promised {
+                            crate::axes::plan_hut_ref(
+                                &self.config,
+                                &self.layout.places,
+                                Some(&self.wood_stand_ids),
+                                Some(&self.outcrop_ids),
+                                &self.huts,
+                                &spare_ref,
+                                minute,
+                                speed,
+                            )
+                        } else {
+                            None
+                        }
                     } else {
-                        None
-                    }
-                } else {
-                    hut_plan
-                };
-                (hut_plan, hut_plan_with_spare)
+                        hut_plan
+                    };
+                    (hut_plan, hut_plan_with_spare)
+                }
             } else {
                 (None, None)
             };
-        // Only reveal parent hut shelter indirectly via `hut_whole`; avoid duplicating huts slice.
-        let _ = parent_huts;
-        let seen_company: Vec<(usize, PointCm)> = person
-            .memory
-            .met_position
-            .iter()
-            .filter_map(|(&oid, &pt)| {
-                if person.memory.seen_minute.get(oid).copied() == Some(minute.0)
-                    && self.foragers.get(oid).is_some_and(|o| o.alive)
-                {
-                    Some((oid, pt))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let known_flags: Vec<(usize, PointCm)> = person
-            .memory
-            .known_flags
-            .iter()
-            .filter_map(|&gid| {
-                let g = self.groups.get(gid)?;
-                g.dissolved_minute.is_none().then_some((g.id, g.flag))
-            })
-            .collect();
+        let (seen_company, known_flags) = if person.group_id.is_none() {
+            let seen_company: Vec<(usize, PointCm)> = person
+                .memory
+                .met_position
+                .iter()
+                .enumerate()
+                .filter_map(|(oid, opt_pt)| {
+                    let pt = (*opt_pt)?;
+                    if person.memory.seen_minute.get(oid).copied() == Some(minute.0)
+                        && self.foragers.get(oid).is_some_and(|o| o.alive)
+                    {
+                        Some((oid, pt))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let known_flags: Vec<(usize, PointCm)> = person
+                .memory
+                .known_flags
+                .iter()
+                .filter_map(|&gid| {
+                    let g = self.groups.get(gid)?;
+                    g.dissolved_minute.is_none().then_some((g.id, g.flag))
+                })
+                .collect();
+            (seen_company, known_flags)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         ForagerView::new(
             &self.config,
@@ -1157,17 +1191,44 @@ impl ValleyState {
             seen_company,
             known_flags,
         )
+        .with_place_triangles(&self.place_triangles)
+    }
+
+    /// Updates `self.people_index.person_chunk` in place without allocating a `presences` `Vec`.
+    pub fn locate_people_in_place(&mut self, minute: Minute) {
+        let nav = &self.nav;
+        let routes = &self.route_paths;
+        let foragers = &self.foragers;
+        let index = &mut self.people_index;
+        crate::perception::locate_people_iter_map(
+            index,
+            nav,
+            foragers.iter().map(|p| PersonPresence {
+                id: p.id,
+                alive: p.alive,
+                position: p.position,
+                task: p.task.as_ref(),
+                water_deficit_ml: p.water_deficit_ml,
+                urgent_thirst_ml: p.nature.thirst_thresholds.urgent,
+            }),
+            routes,
+            minute,
+        );
+    }
+
+    /// Releases heavy shoreline clip geometry retained only for initial map rendering.
+    pub fn release_shore_geometry(&mut self) {
+        Arc::make_mut(&mut self.layout).terrain.water.shore = None;
+    }
+
+    /// Releases full terrain and shoreline geometry after renderer backgrounds have been baked.
+    pub fn release_render_geometry(&mut self) {
+        Arc::make_mut(&mut self.layout).terrain = crate::terrain::Terrain::empty();
     }
 
     /// Ensures the person's chunk occupancy index matches their current positions at `minute`.
     pub fn reindex_people(&mut self, minute: Minute) {
-        let mut index = std::mem::replace(
-            &mut self.people_index,
-            PeopleIndex::new(self.nav.chunk_cells, 0),
-        );
-        let presences = self.presences();
-        reindex_people(&mut index, &self.nav, &presences, &self.route_paths, minute);
-        self.people_index = index;
+        self.locate_people_in_place(minute);
     }
 }
 
@@ -1377,10 +1438,10 @@ pub fn measure_task(state: &mut ValleyState, id: usize, minute: Minute) {
     if to <= from {
         return;
     }
-    let before = energy_at(task, from, Some(&state.body_routes));
-    let after = energy_at(task, to, Some(&state.body_routes));
-    let wet_before = water_at(task, from, Some(&state.body_routes));
-    let wet_after = water_at(task, to, Some(&state.body_routes));
+    let before = energy_at_map(task, from, Some(&state.body_routes));
+    let after = energy_at_map(task, to, Some(&state.body_routes));
+    let wet_before = water_at_map(task, from, Some(&state.body_routes));
+    let wet_after = water_at_map(task, to, Some(&state.body_routes));
     let spent = i64::from(before.kcal.0.max(0)) - i64::from(after.kcal.0.max(0));
     let minutes = to.0 - from.0;
     let seconds = minutes * 60;
@@ -1463,14 +1524,38 @@ pub fn measure_task(state: &mut ValleyState, id: usize, minute: Minute) {
     }
 }
 
-/// Creates a validated valley at minute 0. Returns `Err` if config validation or layout generation fails.
+/// Creates a validated valley at minute 0, discarding heavy shoreline clip geometry used only for rendering.
 pub fn create_valley(config: ValleyConfig) -> Result<ValleyState, LayoutError> {
+    create_valley_with_shore(config, false)
+}
+
+/// Creates a validated valley at minute 0, optionally retaining `layout.terrain.water.shore` for renderers.
+pub fn create_valley_with_shore(
+    config: ValleyConfig,
+    retain_shore: bool,
+) -> Result<ValleyState, LayoutError> {
     config
         .validate()
         .map_err(|errs| LayoutError(errs.join("; ")))?;
-    let layout = generate_layout(&config)?;
-    let nav = nav_from_layout(&config, &layout);
+    let mut layout = generate_layout(&config)?;
+    let nav = nav_from_layout_take(&config, &mut layout);
+    if !retain_shore {
+        layout.terrain.water.shore = None;
+    }
     let place_heights = build_place_heights(&nav, &layout.places);
+    let place_triangles: Vec<i32> = (0..layout.places.count)
+        .map(|id| {
+            crate::routes::walkable_triangle(
+                &nav.mesh,
+                None,
+                crate::units::PointCm::new(
+                    crate::units::Cm(layout.places.x[id]),
+                    crate::units::Cm(layout.places.y[id]),
+                ),
+            )
+            .map_or(-1, |t| t as i32)
+        })
+        .collect();
     let food_grid = build_food_place_grid(&layout.places);
 
     let place_count = layout.places.count;
@@ -1479,14 +1564,20 @@ pub fn create_valley(config: ValleyConfig) -> Result<ValleyState, LayoutError> {
     let mut log_stock = vec![0i32; place_count];
     let felled_minute = vec![None; place_count];
     let mut stone_stock = vec![0i32; place_count];
+    let mut wood_stand_ids = Vec::new();
+    let mut outcrop_ids = Vec::new();
     for id in 0..place_count {
         match layout.places.kind[id] {
             PlaceKind::BerryThicket => wood_stock[id] = config.berry_thicket_wood_kg.0,
             PlaceKind::WoodStand => {
                 wood_stock[id] = config.stand_wood_kg.0;
                 log_stock[id] = config.stand_logs;
+                wood_stand_ids.push(id as u32);
             }
-            PlaceKind::StoneOutcrop => stone_stock[id] = config.outcrop_stones,
+            PlaceKind::StoneOutcrop => {
+                stone_stock[id] = config.outcrop_stones;
+                outcrop_ids.push(id as u32);
+            }
             PlaceKind::HazelThicket => {}
         }
     }
@@ -1510,6 +1601,9 @@ pub fn create_valley(config: ValleyConfig) -> Result<ValleyState, LayoutError> {
             grown: 0,
             caught: 0,
         });
+    }
+    if !retain_shore {
+        layout.terrain = crate::terrain::Terrain::empty();
     }
 
     let births = draw_birth_minutes(&config);
@@ -1633,12 +1727,16 @@ pub fn create_valley(config: ValleyConfig) -> Result<ValleyState, LayoutError> {
         layout: Arc::new(layout),
         nav: Arc::new(nav),
         place_heights: Arc::new(place_heights),
+        place_triangles: Arc::new(place_triangles),
         food_grid: Arc::new(food_grid),
+        wood_stand_ids: Arc::new(wood_stand_ids),
+        outcrop_ids: Arc::new(outcrop_ids),
         minute: Minute::ZERO,
         queue,
-        routes: Vec::new(),
-        body_routes: Vec::new(),
-        route_paths: Vec::new(),
+        routes: BTreeMap::new(),
+        body_routes: BTreeMap::new(),
+        route_paths: BTreeMap::new(),
+        next_route_id: 0,
         people_index,
         last_interval: Vec::new(),
         water_withdrawals: BTreeMap::new(),
@@ -1766,7 +1864,12 @@ fn finish_day(state: &mut ValleyState, minute: Minute) {
         .foragers
         .iter()
         .map(|p| match &p.task {
-            Some(t) => i64::from(energy_at(t, minute, Some(&state.body_routes)).kcal.0.max(0)),
+            Some(t) => i64::from(
+                energy_at_map(t, minute, Some(&state.body_routes))
+                    .kcal
+                    .0
+                    .max(0),
+            ),
             None => i64::from(p.energy_kcal.0),
         })
         .collect();
@@ -1774,7 +1877,7 @@ fn finish_day(state: &mut ValleyState, minute: Minute) {
         .foragers
         .iter()
         .map(|p| match &p.task {
-            Some(t) => i64::from(water_at(t, minute, Some(&state.body_routes)).ml.0),
+            Some(t) => i64::from(water_at_map(t, minute, Some(&state.body_routes)).ml.0),
             None => i64::from(p.water_deficit_ml.0),
         })
         .collect();
@@ -1843,31 +1946,119 @@ fn finish_day(state: &mut ValleyState, minute: Minute) {
     }
 }
 
-/// Frees segment buffers for routes below the lowest route still actively walked or ridden.
-/// Route IDs remain monotonic and index-stable.
+/// Reusable simulation workspace holding shared A* search buffers, geometry caches, and
+/// lightweight per-person navigation caches across frame-by-frame or day-by-day calls.
+#[derive(Debug, Clone, Default)]
+pub struct ValleyWorkspace {
+    pub nav: SharedNavScratch,
+    pub persons: Vec<KnowledgeCache>,
+}
+
+impl ValleyWorkspace {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn for_valley(state: &ValleyState) -> Self {
+        let mut ws = Self::default();
+        ws.ensure_people(state.foragers.len());
+        ws
+    }
+
+    #[inline]
+    pub fn ensure_people(&mut self, count: usize) {
+        if self.persons.len() < count {
+            self.persons.resize_with(count, KnowledgeCache::default);
+        }
+    }
+}
+
+/// Convenience wrapper bundling a [`ValleyState`] and reusable [`ValleyWorkspace`] for frame loops.
+#[derive(Debug, Clone)]
+pub struct ValleyRunner {
+    pub state: ValleyState,
+    pub workspace: ValleyWorkspace,
+}
+
+impl ValleyRunner {
+    pub fn create(config: ValleyConfig) -> Result<Self, LayoutError> {
+        let state = create_valley(config)?;
+        let workspace = ValleyWorkspace::for_valley(&state);
+        Ok(Self { state, workspace })
+    }
+
+    pub fn from_state(state: ValleyState) -> Self {
+        let workspace = ValleyWorkspace::for_valley(&state);
+        Self { state, workspace }
+    }
+
+    #[inline]
+    pub fn advance_to(&mut self, to_minute: Minute) {
+        advance_valley_with_cache(&mut self.state, to_minute, &mut self.workspace);
+    }
+
+    #[inline]
+    pub fn advance_days(&mut self, days: i64) {
+        let target = Minute(self.state.minute.0 + days * MINUTES_PER_DAY);
+        self.advance_to(target);
+    }
+
+    #[inline]
+    pub fn digest(&self) -> ValleyDigest {
+        valley_digest(&self.state)
+    }
+
+    #[inline]
+    pub fn into_state(self) -> ValleyState {
+        self.state
+    }
+}
+
+/// Removes an active route from the sparse route maps when no living person references it anymore.
+#[inline]
+pub fn release_route_if_unused(state: &mut ValleyState, route_id: usize) {
+    if !state.routes.contains_key(&route_id) {
+        return;
+    }
+    let in_use = state.foragers.iter().any(|person| {
+        person.task.as_ref().is_some_and(|task| {
+            matches!(task.kind, TaskKind::Walk | TaskKind::Carried)
+                && task.route_id == Some(route_id)
+        })
+    });
+    if !in_use {
+        state.routes.remove(&route_id);
+        state.body_routes.remove(&route_id);
+        state.route_paths.remove(&route_id);
+    }
+}
+
+/// Removes every route no longer referenced by any active walk or ride.
+/// Route IDs remain strictly monotonic via `ValleyState::next_route_id`.
 pub fn release_routes(state: &mut ValleyState) {
-    let mut lowest = state.routes.len();
+    if state.routes.is_empty() {
+        return;
+    }
+    let mut active = Vec::new();
     for person in &state.foragers {
         if let Some(task) = &person.task
             && matches!(task.kind, TaskKind::Walk | TaskKind::Carried)
             && let Some(rid) = task.route_id
         {
-            lowest = lowest.min(rid);
+            active.push(rid);
         }
     }
-    let mut id = lowest;
-    while id > 0 {
-        id -= 1;
-        if state.routes[id].segments.is_empty()
-            && state.body_routes[id].segments.is_empty()
-            && state.route_paths[id].segments.is_empty()
-        {
-            break;
-        }
-        state.routes[id].segments = Vec::new();
-        state.body_routes[id].segments = Vec::new();
-        state.route_paths[id].segments = Vec::new();
-    }
+    active.sort_unstable();
+    active.dedup();
+    state
+        .routes
+        .retain(|id, _| active.binary_search(id).is_ok());
+    state
+        .body_routes
+        .retain(|id, _| active.binary_search(id).is_ok());
+    state
+        .route_paths
+        .retain(|id, _| active.binary_search(id).is_ok());
 }
 
 /// Steps a cloned copy of `previous` forward to `to_minute` without mutating `previous`.
@@ -1883,6 +2074,16 @@ pub fn step_valley(previous: &ValleyState, to_minute: Minute) -> ValleyState {
 
 /// Advances `state` in place to `to_minute`, identical to [`step_valley`].
 pub fn advance_valley(state: &mut ValleyState, to_minute: Minute) {
+    let mut workspace = ValleyWorkspace::for_valley(state);
+    advance_valley_with_cache(state, to_minute, &mut workspace);
+}
+
+/// Advances `state` in place to `to_minute`, reusing caller-owned search buffers and caches.
+pub fn advance_valley_with_cache(
+    state: &mut ValleyState,
+    to_minute: Minute,
+    workspace: &mut ValleyWorkspace,
+) {
     assert!(
         to_minute >= state.minute,
         "target minute must be at or after current minute"
@@ -1893,7 +2094,7 @@ pub fn advance_valley(state: &mut ValleyState, to_minute: Minute) {
     if to_minute == start {
         return;
     }
-    let mut kcaches = vec![crate::routes::KnowledgeCache::default(); state.foragers.len()];
+    workspace.ensure_people(state.foragers.len());
     while let Some(peek) = state.queue.peek() {
         if peek.minute > to_minute {
             break;
@@ -1905,7 +2106,7 @@ pub fn advance_valley(state: &mut ValleyState, to_minute: Minute) {
             if minute_of_day(entry.minute) == 0 {
                 finish_day(state, entry.minute);
             }
-            let events = world_wake_cached(state, entry.minute, &mut kcaches);
+            let events = world_wake_with_workspace(state, entry.minute, workspace);
             record(state, events);
             state.queue.schedule(crate::clock::WakeEntry::new(
                 Minute(entry.minute.0 + 60),
@@ -1913,20 +2114,25 @@ pub fn advance_valley(state: &mut ValleyState, to_minute: Minute) {
                 0,
                 WakeKind::World,
             ));
-        } else if entry.kind != WakeKind::Arrival || arrival(state, entry) {
-            let pid = entry.id as usize;
-            if kcaches.len() <= pid {
-                kcaches.resize_with(pid + 1, Default::default);
+        } else {
+            let arr_ok = if entry.kind == WakeKind::Arrival {
+                arrival(state, entry)
+            } else {
+                true
+            };
+            if arr_ok {
+                let pid = entry.id as usize;
+                workspace.ensure_people(pid + 1);
+                let events = person_wake_with_workspace(
+                    state,
+                    pid,
+                    entry.minute,
+                    entry.kind,
+                    None,
+                    workspace,
+                );
+                record(state, events);
             }
-            let events = person_wake_cached(
-                state,
-                pid,
-                entry.minute,
-                entry.kind,
-                None,
-                &mut kcaches[pid],
-            );
-            record(state, events);
         }
     }
     state.minute = to_minute;

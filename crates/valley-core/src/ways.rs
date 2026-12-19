@@ -7,8 +7,9 @@ use crate::config::ValleyConfig;
 use crate::mesh::GROUND_AREA;
 use crate::nature::{PersonNature, person_config};
 use crate::routes::{
-    Knowledge, KnowledgeCache, NavMap, PlanKind, Route, WalkEnergyRates, corridor_route_with_rates,
-    knows, line_corridor, plan_corridor_cached, route_triangle_cached,
+    Knowledge, KnowledgeCache, NavMap, PlanKind, Route, SharedNavScratch, WalkEnergyRates,
+    corridor_route_with_rates_scratch, knows, line_corridor, plan_corridor_scratch,
+    route_triangle_scratch,
 };
 use crate::units::{Kg, Minute, PointCm};
 
@@ -96,6 +97,98 @@ pub fn way_valid(nav: &NavMap, knowledge: &Knowledge, way: &Way) -> bool {
         .all(|&t| mesh.area[t] == GROUND_AREA && knows(knowledge, t))
 }
 
+/// Finds a route corridor to `target`, reusing `kcache` and `shared` scratch buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn find_walk_scratch(
+    nav: &NavMap,
+    config: &ValleyConfig,
+    nature: &PersonNature,
+    minute: Minute,
+    from: PointCm,
+    knowledge: &Knowledge,
+    ways: &[Way],
+    target: PointCm,
+    habitual: bool,
+    load_kg: Kg,
+    kcache: &mut KnowledgeCache,
+    shared: &mut SharedNavScratch,
+) -> Option<WalkFound> {
+    let first = route_triangle_scratch(nav, knowledge, from, None, shared)?;
+    let last = route_triangle_scratch(nav, knowledge, target, None, shared)?;
+    let personal = person_config(config, nature);
+    let rates = WalkEnergyRates::from_nature(nature);
+
+    let make = |corridor: Option<Vec<usize>>,
+                plan: WalkPlan,
+                way_id: Option<u64>,
+                drop_id: Option<u64>,
+                rechecked: bool,
+                shared: &mut SharedNavScratch| WalkFound {
+        route: corridor
+            .as_deref()
+            .map(|c| {
+                corridor_route_with_rates_scratch(
+                    nav, &personal, rates, load_kg, c, from, target, shared,
+                )
+            })
+            .unwrap_or_else(Route::empty),
+        plan,
+        corridor,
+        way_id,
+        drop_id,
+        rechecked,
+        habitual,
+        from,
+        target,
+    };
+
+    if from == target {
+        return Some(make(None, WalkPlan::Straight, None, None, false, shared));
+    }
+
+    let mut drop_id = None;
+    let mut rechecked = false;
+    if habitual && way_to(ways, first, target).is_some() {
+        let way = way_to(ways, first, target).expect("checked");
+        let valid = way_valid(nav, knowledge, way);
+        rechecked = valid
+            && (minute.0 - way.planned_minute.0) >= config.way_recheck_minutes.0
+            && way.revision != knowledge.revision;
+        if !valid || rechecked {
+            drop_id = Some(way.id);
+        } else {
+            let start = if way.b == target { way.a } else { way.b };
+            let plan = if from == start {
+                WalkPlan::Way
+            } else {
+                WalkPlan::Joined
+            };
+            return Some(make(
+                Some(way_part(way, first, target)),
+                plan,
+                Some(way.id),
+                None,
+                false,
+                shared,
+            ));
+        }
+    }
+
+    let planned = plan_corridor_scratch(nav, knowledge, first, last, from, target, kcache, shared)?;
+    let plan = match planned.plan {
+        PlanKind::Straight => WalkPlan::Straight,
+        PlanKind::Steered => WalkPlan::Steered,
+    };
+    Some(make(
+        Some(planned.corridor),
+        plan,
+        None,
+        drop_id,
+        rechecked,
+        shared,
+    ))
+}
+
 /// Finds a route corridor to `target`, reusing a remembered habitual way unless invalid or due
 /// for recheck, else planning straight or steered over known ground.
 #[allow(clippy::too_many_arguments)]
@@ -120,66 +213,21 @@ pub fn find_walk(
             &mut owned_cache
         }
     };
-    let first = route_triangle_cached(nav, knowledge, from, None, kcache)?;
-    let last = route_triangle_cached(nav, knowledge, target, None, kcache)?;
-    let personal = person_config(config, nature);
-    let rates = WalkEnergyRates::from_nature(nature);
-
-    let make = |corridor: Option<Vec<usize>>,
-                plan: WalkPlan,
-                way_id: Option<u64>,
-                drop_id: Option<u64>,
-                rechecked: bool| WalkFound {
-        route: corridor
-            .as_deref()
-            .map(|c| corridor_route_with_rates(nav, &personal, rates, load_kg, c, from, target))
-            .unwrap_or_else(Route::empty),
-        plan,
-        corridor,
-        way_id,
-        drop_id,
-        rechecked,
-        habitual,
+    let mut shared = SharedNavScratch::default();
+    find_walk_scratch(
+        nav,
+        config,
+        nature,
+        minute,
         from,
+        knowledge,
+        ways,
         target,
-    };
-
-    if from == target {
-        return Some(make(None, WalkPlan::Straight, None, None, false));
-    }
-
-    let mut drop_id = None;
-    let mut rechecked = false;
-    if habitual && let Some(way) = way_to(ways, first, target) {
-        let valid = way_valid(nav, knowledge, way);
-        rechecked = valid
-            && (minute.0 - way.planned_minute.0) >= config.way_recheck_minutes.0
-            && way.revision != knowledge.revision;
-        if !valid || rechecked {
-            drop_id = Some(way.id);
-        } else {
-            let start = if way.b == target { way.a } else { way.b };
-            let plan = if from == start {
-                WalkPlan::Way
-            } else {
-                WalkPlan::Joined
-            };
-            return Some(make(
-                Some(way_part(way, first, target)),
-                plan,
-                Some(way.id),
-                None,
-                false,
-            ));
-        }
-    }
-
-    let planned = plan_corridor_cached(nav, knowledge, first, last, from, target, kcache)?;
-    let plan = match planned.plan {
-        PlanKind::Straight => WalkPlan::Straight,
-        PlanKind::Steered => WalkPlan::Steered,
-    };
-    Some(make(Some(planned.corridor), plan, None, drop_id, rechecked))
+        habitual,
+        load_kg,
+        kcache,
+        &mut shared,
+    )
 }
 
 /// Updates `memory` after a walk: drops invalidated/rechecked way, refreshes a reused way's LRU

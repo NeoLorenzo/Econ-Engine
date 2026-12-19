@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::body::{energy_at, new_hydration};
+use crate::body::{energy_at_map, new_hydration};
 use crate::calendar::{day_of, minute_of_day};
 use crate::config::ValleyConfig;
 use crate::engine::{Forager, Pregnancy, ValleyEvent, ValleyState};
@@ -20,7 +20,7 @@ use crate::routes::{NavMap, chunk_of};
 use crate::skills::{
     DerivedSkills, ExperienceState, TECHNIQUE, learn_of, no_task_seconds, skills_of,
 };
-use crate::tasks::{TaskKind, position_at};
+use crate::tasks::{TaskKind, position_at_map};
 use crate::trade::wood_matters;
 use crate::units::{Kcal, Kg, MINUTES_PER_DAY, Minute, Ml, PointCm};
 use crate::ways::WayMemory;
@@ -144,7 +144,7 @@ pub fn new_person(
         thirsty: hydration.thirsty,
         last_wake_minute: p.minute,
         task: None,
-        memory: PersonMemory::new(p.id, nav.mesh.triangles, layout.places.count, p.count),
+        memory: PersonMemory::new_for_nav(p.id, nav, layout.places.count, p.count),
         ways: WayMemory::default(),
         fish_memory: BTreeMap::new(),
         arrival_from: vec![-1; p.count],
@@ -254,8 +254,8 @@ pub fn set_nature(person: &mut Forager, nature: PersonNature, minute: Minute) {
 
 /// Whether two people stand within talking distance at `minute`.
 pub fn within_talk(state: &ValleyState, a: &Forager, b: &Forager, minute: Minute) -> bool {
-    let p = position_at(&state.route_paths, a.position, a.task.as_ref(), minute);
-    let q = position_at(&state.route_paths, b.position, b.task.as_ref(), minute);
+    let p = position_at_map(&state.route_paths, a.position, a.task.as_ref(), minute);
+    let q = position_at_map(&state.route_paths, b.position, b.task.as_ref(), minute);
     let talk = i64::from(state.config.talk_radius_cm.0);
     distance_sq(p, q) <= (talk * talk) as u64
 }
@@ -292,7 +292,7 @@ pub fn can_conceive(state: &ValleyState, woman: &Forager, minute: Minute) -> boo
         return false;
     }
     let energy = match &woman.task {
-        Some(task) => energy_at(task, minute, Some(&state.body_routes)).kcal,
+        Some(task) => energy_at_map(task, minute, Some(&state.body_routes)).kcal,
         None => woman.energy_kcal,
     };
     if energy < woman.nature.fecund_reserve_kcal {
@@ -323,6 +323,7 @@ pub fn add_person(state: &mut ValleyState, person: Forager) {
     for other in &mut state.foragers {
         other.memory.seen_minute.push(-1);
         other.memory.met_minute.push(-1);
+        other.memory.met_position.push(None);
         other.arrival_from.push(-1);
     }
     state.foragers.push(person);

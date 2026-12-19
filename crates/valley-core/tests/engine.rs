@@ -144,10 +144,10 @@ fn advance_valley_in_place_equals_step_valley_and_frees_old_routes() {
             })
         })
         .min()
-        .unwrap_or(owned.routes.len());
+        .unwrap_or(owned.next_route_id);
     assert!(lowest > 0);
-    for route in owned.routes.iter().take(lowest) {
-        assert!(route.segments.is_empty());
+    for &id in owned.routes.keys() {
+        assert!(id >= lowest);
     }
     cfg = owned.config.clone();
     assert_eq!(cfg.validate(), Ok(()));
@@ -171,7 +171,17 @@ fn two_pickers_cannot_overdraw_a_thicket_and_full_wood_load_heads_home() {
         p.energy_kcal = Kcal(63_000);
         p.hungry = true;
         p.memory.known_places.fill(0);
+        p.memory.known_food_rev += 1;
         p.memory.place_checked_minute.fill(600);
+        p.memory.checked_food_list = (0..s.layout.places.count)
+            .filter(|&pid| {
+                matches!(
+                    s.layout.places.kind[pid],
+                    PlaceKind::BerryThicket | PlaceKind::HazelThicket
+                )
+            })
+            .map(|pid| pid as u32)
+            .collect();
         p.memory.place_stock.fill(0);
         p.memory.place_stock[0] = 1_000;
         p.memory.own_knowledge().fill_all();
@@ -297,7 +307,9 @@ fn stores_gather_eat_and_spoil_in_full_engine_loop() {
     p.wood = Kg(20);
     p.short_of_wood = false;
     p.memory.known_places[hazel_id] = s.minute.0;
+    p.memory.known_food_rev += 1;
     p.memory.place_checked_minute[hazel_id] = s.minute.0;
+    p.memory.checked_food_list.push(hazel_id as u32);
     p.memory.place_stock[hazel_id] = s.food_stock[hazel_id];
 
     let gathered = step_valley(&s, Minute(s.minute.0 + 1));

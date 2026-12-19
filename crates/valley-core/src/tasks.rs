@@ -357,6 +357,25 @@ pub fn position_along(route: &RoutePath, elapsed_minutes: i64) -> PointCm {
     last.end
 }
 
+#[inline]
+fn position_at_with<'a>(
+    person_pos: PointCm,
+    task: Option<&TaskRecord>,
+    minute: Minute,
+    lookup: impl Fn(usize) -> Option<&'a RoutePath>,
+) -> PointCm {
+    if let Some(t) = task
+        && matches!(t.kind, TaskKind::Walk | TaskKind::Carried)
+        && let Some(route_id) = t.route_id
+        && let Some(route) = lookup(route_id)
+        && !route.segments.is_empty()
+    {
+        let origin = t.walk_start_minute.unwrap_or(t.start_minute);
+        return position_along(route, minute.0 - origin.0);
+    }
+    person_pos
+}
+
 /// Current world position of a person at `minute`, interpolating along active walk/carried routes.
 pub fn position_at(
     routes: &[RoutePath],
@@ -364,16 +383,17 @@ pub fn position_at(
     task: Option<&TaskRecord>,
     minute: Minute,
 ) -> PointCm {
-    if let Some(t) = task
-        && matches!(t.kind, TaskKind::Walk | TaskKind::Carried)
-        && let Some(route_id) = t.route_id
-        && let Some(route) = routes.get(route_id)
-        && !route.segments.is_empty()
-    {
-        let origin = t.walk_start_minute.unwrap_or(t.start_minute);
-        return position_along(route, minute.0 - origin.0);
-    }
-    person_pos
+    position_at_with(person_pos, task, minute, |id| routes.get(id))
+}
+
+/// Current world position of a person at `minute` backed by a sparse active route map.
+pub fn position_at_map(
+    routes: &std::collections::BTreeMap<usize, RoutePath>,
+    person_pos: PointCm,
+    task: Option<&TaskRecord>,
+    minute: Minute,
+) -> PointCm {
+    position_at_with(person_pos, task, minute, |id| routes.get(&id))
 }
 
 #[cfg(test)]

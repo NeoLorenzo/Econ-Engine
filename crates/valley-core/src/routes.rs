@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::bank_search::{BankIndex, BodyGrid, build_body_grid, index_banks};
+use crate::bank_search::{BankIndex, BodyGrid, build_body_grid, index_banks_with_slots};
 use crate::banks::{cross_xy, point_segment_dist_sq_le};
 pub use crate::body::TIME_UNITS_PER_MINUTE;
 use crate::body::{BodyRoute, BodyRouteSegment};
@@ -52,11 +52,28 @@ pub struct NavMap {
     pub ground: Vec<u8>,
     pub access_banks: Vec<BankMemory>,
     pub bank_chunks: Vec<Vec<BankMemory>>,
+    /// Dense slot index into `access_banks` aligned with `bank_chunks`.
+    pub bank_chunk_slots: Vec<Vec<u32>>,
+    /// Dense slot index in `access_banks` for shore half-edge `3 * t + e`, or `-1`.
+    pub bank_slot_by_halfedge: Vec<i32>,
     pub bank_index: BankIndex,
     pub body_grid: BodyGrid,
     pub links: ChunkLinks,
     /// Position of each triangle inside its chunk's slice of `mesh.chunk_triangles`.
     pub slots: Vec<i32>,
+    /// Precomputed `cut_path` clamp bound `ceil(CUT_SCALE^2 / floor(sqrt(edge_sq * CUT_SCALE^2)))`
+    /// indexed by half-edge `3 * t + e` (`0` for short edges `< 4 cm^2`).
+    pub min_s_by_halfedge: Vec<u32>,
+    /// Precomputed `(dx, dy)` chunk-grid gap tables (`dx * chunk_cells + dy`).
+    pub gap_floor_lut: Vec<i64>,
+    pub gap_ceil_lut: Vec<i64>,
+    /// Precomputed doubled edge midpoints `vx[a]+vx[b]`, `vy[a]+vy[b]` indexed by half-edge `3*t+e`.
+    pub edge_mx2: Vec<i32>,
+    pub edge_my2: Vec<i32>,
+    /// Opposite edge index (`0..3`) in `mesh.tn[3*t+e]`, or `3` on boundaries.
+    pub opp_edge: Vec<u8>,
+    /// Exact `scaled_dist_ceil` between midpoint pairs `(0,1), (0,2), (1,2)` of each triangle.
+    pub tri_mid_step: Vec<u32>,
 }
 
 /// Bitset of seen triangles plus lazily allocated chunk completion flags.
@@ -66,6 +83,10 @@ pub struct Knowledge {
     pub revision: u64,
     pub fully_known: Option<Vec<u8>>,
     pub banks_known: Option<Vec<u8>>,
+    /// Per-row bitmask of chunks where both `banks_known` and `fully_known` are set (when `chunk_cells <= 64`).
+    pub done_row_mask: Option<Vec<u64>>,
+    pub done_chunk_count: u32,
+    pub all_chunks_done: bool,
 }
 
 impl Knowledge {
@@ -75,6 +96,9 @@ impl Knowledge {
             revision: 0,
             fully_known: None,
             banks_known: None,
+            done_row_mask: None,
+            done_chunk_count: 0,
+            all_chunks_done: false,
         }
     }
 
@@ -82,12 +106,18 @@ impl Knowledge {
     pub fn fill_all(&mut self) {
         self.triangles.fill(u8::MAX);
         self.revision += 1;
+        self.done_row_mask = None;
+        self.done_chunk_count = 0;
+        self.all_chunks_done = false;
     }
 
     /// Clears a single triangle bit (used by tests/fixtures).
     pub fn forget_triangle(&mut self, t: usize) {
         if let Some(byte) = self.triangles.get_mut(t >> 3) {
             *byte &= !(1u8 << (t & 7));
+            self.done_row_mask = None;
+            self.done_chunk_count = 0;
+            self.all_chunks_done = false;
         }
     }
 }
@@ -202,6 +232,8 @@ pub struct Components {
     pub revision: u64,
     pub parent: Vec<i32>,
     pub frontier: BTreeSet<usize>,
+    /// Packed membership bitset matching `frontier` so `carry_components` skips redundant BTreeSet ops.
+    pub frontier_bits: Vec<u8>,
 }
 
 impl Components {
@@ -217,11 +249,13 @@ impl Components {
     }
 }
 
-/// Per-chunk connected pieces of known walkable triangles (indexed by lowest triangle ID).
+/// Per-chunk connected pieces of known walkable triangles (indexed by chunk ID, then local slot).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pieces {
     pub revision: u64,
-    pub chunks: BTreeMap<usize, Vec<i32>>,
+    pub chunks: Vec<Option<Vec<i32>>>,
+    /// Cached deduplicated `(from_piece, to_piece, to_chunk)` edges leaving each chunk, invalidated alongside `chunks`.
+    pub chunk_edges: Vec<Option<Vec<(i32, i32, u16)>>>,
 }
 
 /// Restriction keeping fine A* within one chunk piece.
@@ -233,13 +267,13 @@ pub struct PieceFilter<'a> {
     pub id: i32,
 }
 
-/// Reusable integer search arrays for triangle A* and coarse piece-chain A*.
+/// Reusable integer search arrays (SoA) shared by triangle A* and coarse piece-chain A*.
+/// Separate `seen`/`closed` arrays keep inner-loop rejection checks densely packed in L1 cache.
 #[derive(Debug, Clone, Default)]
 pub struct SearchBuffers {
     costs: Vec<i64>,
     parents: Vec<i32>,
-    px2: Vec<i64>,
-    py2: Vec<i64>,
+    in_edge: Vec<u8>,
     seen: Vec<u32>,
     closed: Vec<u32>,
     heap: CellHeap,
@@ -251,8 +285,7 @@ impl SearchBuffers {
         if self.costs.len() != count {
             self.costs.resize(count, 0);
             self.parents.resize(count, -1);
-            self.px2.resize(count, 0);
-            self.py2.resize(count, 0);
+            self.in_edge.resize(count, 3);
             self.seen.resize(count, 0);
             self.closed.resize(count, 0);
             self.stamp = 0;
@@ -269,12 +302,93 @@ impl SearchBuffers {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct GroundCacheEntry {
+pub struct GroundCacheEntry {
     inside: Vec<usize>,
     near: Vec<usize>,
 }
 
-/// Explicit, thread-safe replacement for TypeScript's `WeakMap` navigation caches.
+/// Reusable integer search and geometry scratch workspace shared across all agents in one valley.
+///
+/// Hoisting this out of per-person caches cuts memory by ~40× on 40-founder valleys while keeping
+/// every search 100% deterministic because each call stamps or clears what it uses.
+#[derive(Debug, Clone, Default)]
+pub struct SharedNavScratch {
+    /// Single AoS search workspace shared by triangle A* and coarse piece-chain A*.
+    pub search_buffers: SearchBuffers,
+    pub height_cache: BTreeMap<(i32, i32), i32>,
+    pub ground_cache: BTreeMap<(i32, i32), GroundCacheEntry>,
+    pub(crate) portals: Vec<(usize, usize)>,
+    pub(crate) portal_min_s: Vec<u32>,
+    pub(crate) funnel_pts: Vec<(PointCm, PointCm)>,
+    pub(crate) funnel_path: Vec<PointCm>,
+    pub(crate) cut_pieces: Vec<CutPiece>,
+    pub(crate) added_triangles: Vec<usize>,
+    pub(crate) seen_chunk_stamp: Vec<u32>,
+    pub(crate) chunk_stamp: u32,
+    pub(crate) body_stamp: Vec<u32>,
+    pub(crate) body_stamp_val: u32,
+    pub(crate) carry_stamp: Vec<u32>,
+    pub(crate) carry_stamp_val: u32,
+    pub(crate) route_entries: Vec<crate::perception::RouteChunkEntry>,
+    pub(crate) food_ties: Vec<crate::forager::FoodTieCandidate>,
+    /// Bounded cache of exact in-chunk A* corridors for `fully_known` chunks (immutable across all agents).
+    pub(crate) full_chunk_corridors: BTreeMap<FullChunkCorridorKey, Vec<usize>>,
+}
+
+type FullChunkCorridorKey = (u32, u32, i32, i32, i32, i32);
+
+type AccessBankBuild = (
+    Vec<BankMemory>,
+    Vec<Vec<BankMemory>>,
+    Vec<Vec<u32>>,
+    Vec<i32>,
+);
+
+impl SharedNavScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn next_carry_stamp(&mut self, count: usize) -> u32 {
+        if self.carry_stamp.len() != count {
+            self.carry_stamp.resize(count, 0);
+            self.carry_stamp_val = 0;
+        }
+        if self.carry_stamp_val == u32::MAX {
+            self.carry_stamp.fill(0);
+            self.carry_stamp_val = 0;
+        }
+        self.carry_stamp_val += 1;
+        self.carry_stamp_val
+    }
+
+    pub(crate) fn next_body_stamp(&mut self, max_id: usize) -> u32 {
+        if self.body_stamp.len() <= max_id {
+            self.body_stamp.resize(max_id + 1, 0);
+        }
+        if self.body_stamp_val == u32::MAX {
+            self.body_stamp.fill(0);
+            self.body_stamp_val = 0;
+        }
+        self.body_stamp_val += 1;
+        self.body_stamp_val
+    }
+
+    pub(crate) fn next_chunk_stamp(&mut self, chunk_count: usize) -> u32 {
+        if self.seen_chunk_stamp.len() != chunk_count {
+            self.seen_chunk_stamp.resize(chunk_count, 0);
+            self.chunk_stamp = 0;
+        }
+        if self.chunk_stamp == u32::MAX {
+            self.seen_chunk_stamp.fill(0);
+            self.chunk_stamp = 0;
+        }
+        self.chunk_stamp += 1;
+        self.chunk_stamp
+    }
+}
+
+/// Lightweight per-person navigation cache (no large search buffers; those live on [`SharedNavScratch`]).
 #[derive(Debug, Clone, Default)]
 pub struct KnowledgeCache {
     pub components: Option<Components>,
@@ -282,10 +396,20 @@ pub struct KnowledgeCache {
     pub frontier_cache: BTreeMap<(i32, i32, u64), Option<PointCm>>,
     pub views_revision: u64,
     pub views_seen: BTreeSet<(i32, i32, i32)>,
-    pub search_buffers: SearchBuffers,
-    pub chain_buffers: SearchBuffers,
-    pub height_cache: BTreeMap<(i32, i32), i32>,
-    ground_cache: BTreeMap<(i32, i32), GroundCacheEntry>,
+    pub bank_query: crate::bank_search::BankQueryCache,
+    pub(crate) known_food_rev: u64,
+    pub(crate) known_food_grid: Vec<u16>,
+    pub(crate) known_food_cells: Vec<crate::forager::KnownFoodCell>,
+    /// Fallback scratch used only by standalone callers that omit a [`SharedNavScratch`].
+    pub(crate) local_scratch: Option<Box<SharedNavScratch>>,
+}
+
+impl KnowledgeCache {
+    #[inline]
+    fn scratch_mut(&mut self) -> &mut SharedNavScratch {
+        self.local_scratch
+            .get_or_insert_with(|| Box::new(SharedNavScratch::default()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,19 +480,51 @@ fn scaled_dist_sq(ax2: i64, ay2: i64, bx2: i64, by2: i64) -> u128 {
 }
 
 #[inline]
+fn isqrt_ceil_u64(n: u64) -> u64 {
+    let root = n.isqrt();
+    if root * root == n { root } else { root + 1 }
+}
+
+#[inline]
 fn scaled_dist_floor(ax2: i64, ay2: i64, bx2: i64, by2: i64) -> i64 {
-    scaled_dist_sq(ax2, ay2, bx2, by2).isqrt() as i64
+    let dx = (bx2 - ax2).wrapping_mul(ASTAR_SCALE as i64);
+    let dy = (by2 - ay2).wrapping_mul(ASTAR_SCALE as i64);
+    if (bx2 - ax2).unsigned_abs() < 2_900_000 && (by2 - ay2).unsigned_abs() < 2_900_000 {
+        let sq = (dx as u64).wrapping_mul(dx as u64) + (dy as u64).wrapping_mul(dy as u64);
+        sq.isqrt() as i64
+    } else {
+        scaled_dist_sq(ax2, ay2, bx2, by2).isqrt() as i64
+    }
 }
 
 #[inline]
 fn scaled_dist_ceil(ax2: i64, ay2: i64, bx2: i64, by2: i64) -> i64 {
-    isqrt_ceil_u128(scaled_dist_sq(ax2, ay2, bx2, by2)) as i64
+    let dx = (bx2 - ax2).wrapping_mul(ASTAR_SCALE as i64);
+    let dy = (by2 - ay2).wrapping_mul(ASTAR_SCALE as i64);
+    if (bx2 - ax2).unsigned_abs() < 2_900_000 && (by2 - ay2).unsigned_abs() < 2_900_000 {
+        let sq = (dx as u64).wrapping_mul(dx as u64) + (dy as u64).wrapping_mul(dy as u64);
+        isqrt_ceil_u64(sq) as i64
+    } else {
+        isqrt_ceil_u128(scaled_dist_sq(ax2, ay2, bx2, by2)) as i64
+    }
 }
 
 #[inline]
 pub(crate) fn cross_xy_i64(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> i128 {
-    (i128::from(bx) - i128::from(ax)) * (i128::from(cy) - i128::from(ay))
-        - (i128::from(by) - i128::from(ay)) * (i128::from(cx) - i128::from(ax))
+    let dx1 = bx - ax;
+    let dy1 = by - ay;
+    let dx2 = cx - ax;
+    let dy2 = cy - ay;
+    const LIM: u64 = 1_000_000_000;
+    if dx1.unsigned_abs() < LIM
+        && dy1.unsigned_abs() < LIM
+        && dx2.unsigned_abs() < LIM
+        && dy2.unsigned_abs() < LIM
+    {
+        i128::from(dx1 * dy2 - dy1 * dx2)
+    } else {
+        i128::from(dx1) * i128::from(dy2) - i128::from(dy1) * i128::from(dx2)
+    }
 }
 
 #[inline]
@@ -395,17 +551,58 @@ struct RationalSq {
 }
 
 impl RationalSq {
+    #[inline]
     fn cmp_exact(self, other: Self) -> core::cmp::Ordering {
-        mul_u128_wide(self.num, other.den).cmp(&mul_u128_wide(other.num, self.den))
+        if self.num <= u128::from(u64::MAX)
+            && self.den <= u128::from(u64::MAX)
+            && other.num <= u128::from(u64::MAX)
+            && other.den <= u128::from(u64::MAX)
+        {
+            (self.num * other.den).cmp(&(other.num * self.den))
+        } else {
+            mul_u128_wide(self.num, other.den).cmp(&mul_u128_wide(other.num, self.den))
+        }
     }
 }
 
 fn segment_distance_sq_half(p: PointHalfCm, a: PointHalfCm, b: PointHalfCm) -> RationalSq {
-    let dx = i128::from(b.x2) - i128::from(a.x2);
-    let dy = i128::from(b.y2) - i128::from(a.y2);
+    let dx = b.x2 - a.x2;
+    let dy = b.y2 - a.y2;
+    let apx = p.x2 - a.x2;
+    let apy = p.y2 - a.y2;
+    const LIM: u64 = 1_000_000_000;
+    if dx.unsigned_abs() < LIM
+        && dy.unsigned_abs() < LIM
+        && apx.unsigned_abs() < LIM
+        && apy.unsigned_abs() < LIM
+    {
+        let len_sq = dx * dx + dy * dy;
+        let proj = apx * dx + apy * dy;
+        if len_sq == 0 || proj <= 0 {
+            return RationalSq {
+                num: (apx * apx + apy * apy) as u128,
+                den: 1,
+            };
+        }
+        if proj >= len_sq {
+            let bpx = p.x2 - b.x2;
+            let bpy = p.y2 - b.y2;
+            return RationalSq {
+                num: (bpx * bpx + bpy * bpy) as u128,
+                den: 1,
+            };
+        }
+        let cr = (dx * apy - dy * apx).unsigned_abs() as u128;
+        return RationalSq {
+            num: cr * cr,
+            den: len_sq as u128,
+        };
+    }
+    let dx = i128::from(dx);
+    let dy = i128::from(dy);
     let len_sq = dx * dx + dy * dy;
-    let apx = i128::from(p.x2) - i128::from(a.x2);
-    let apy = i128::from(p.y2) - i128::from(a.y2);
+    let apx = i128::from(apx);
+    let apy = i128::from(apy);
     let proj = apx * dx + apy * dy;
     if len_sq == 0 || proj <= 0 {
         return RationalSq {
@@ -428,23 +625,21 @@ fn segment_distance_sq_half(p: PointHalfCm, a: PointHalfCm, b: PointHalfCm) -> R
     }
 }
 
+#[inline]
 fn triangle_contains_half(mesh: &GroundMesh, t: usize, p: PointHalfCm) -> bool {
-    for e in 0..3 {
-        let a = mesh.tv[3 * t + e] as usize;
-        let b = mesh.tv[3 * t + (e + 1) % 3] as usize;
-        if cross_xy_i64(
-            i64::from(mesh.vx[a]) * 2,
-            i64::from(mesh.vy[a]) * 2,
-            i64::from(mesh.vx[b]) * 2,
-            i64::from(mesh.vy[b]) * 2,
-            p.x2,
-            p.y2,
-        ) < 0
-        {
-            return false;
-        }
-    }
-    true
+    let base = 3 * t;
+    let a = mesh.tv[base] as usize;
+    let b = mesh.tv[base + 1] as usize;
+    let c = mesh.tv[base + 2] as usize;
+    let ax2 = i64::from(mesh.vx[a]) * 2;
+    let ay2 = i64::from(mesh.vy[a]) * 2;
+    let bx2 = i64::from(mesh.vx[b]) * 2;
+    let by2 = i64::from(mesh.vy[b]) * 2;
+    let cx2 = i64::from(mesh.vx[c]) * 2;
+    let cy2 = i64::from(mesh.vy[c]) * 2;
+    cross_xy_i64(ax2, ay2, bx2, by2, p.x2, p.y2) >= 0
+        && cross_xy_i64(bx2, by2, cx2, cy2, p.x2, p.y2) >= 0
+        && cross_xy_i64(cx2, cy2, ax2, ay2, p.x2, p.y2) >= 0
 }
 
 /// Exact test whether `(x, y)` lies inside closed triangle `t` (0 distance) or within `r_sq`.
@@ -512,7 +707,10 @@ fn ground_at_cached<'a>(
     cache: &'a mut BTreeMap<(i32, i32), GroundCacheEntry>,
 ) -> &'a GroundCacheEntry {
     let key = (p.x.0, p.y.0);
-    if !cache.contains_key(&key) {
+    if cache.len() >= MAX_GROUND_CACHE && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.entry(key).or_insert_with(|| {
         let mut inside = Vec::new();
         let mut near = Vec::new();
         let bc = mesh.bucket_cm.0;
@@ -544,12 +742,8 @@ fn ground_at_cached<'a>(
         inside.dedup();
         near.sort_unstable();
         near.dedup();
-        if cache.len() >= MAX_GROUND_CACHE {
-            cache.clear();
-        }
-        cache.insert(key, GroundCacheEntry { inside, near });
-    }
-    cache.get(&key).expect("inserted above")
+        GroundCacheEntry { inside, near }
+    })
 }
 
 /// Known walkable triangle holding `point`, using `known_triangle` directly when supplied.
@@ -565,7 +759,30 @@ pub fn route_triangle(
     walkable_triangle(&nav.mesh, Some(knowledge), point)
 }
 
-/// Cached variant of [`route_triangle`] reusing `cache.ground_cache`.
+/// Cached variant of [`route_triangle`] reusing `shared.ground_cache`.
+pub fn route_triangle_scratch(
+    nav: &NavMap,
+    knowledge: &Knowledge,
+    point: PointCm,
+    known_triangle: Option<usize>,
+    shared: &mut SharedNavScratch,
+) -> Option<usize> {
+    if let Some(t) = known_triangle {
+        knows(knowledge, t).then_some(t)
+    } else {
+        let found = ground_at_cached(&nav.mesh, point, &mut shared.ground_cache);
+        let mut out = None;
+        for &t in &found.inside {
+            if knows(knowledge, t) {
+                out = Some(t);
+                break;
+            }
+        }
+        out.or_else(|| found.near.iter().find(|&&t| knows(knowledge, t)).copied())
+    }
+}
+
+/// Cached variant of [`route_triangle`] reusing `cache`'s local fallback ground cache.
 pub fn route_triangle_cached(
     nav: &NavMap,
     knowledge: &Knowledge,
@@ -573,16 +790,7 @@ pub fn route_triangle_cached(
     known_triangle: Option<usize>,
     cache: &mut KnowledgeCache,
 ) -> Option<usize> {
-    if let Some(t) = known_triangle {
-        return knows(knowledge, t).then_some(t);
-    }
-    let found = ground_at_cached(&nav.mesh, point, &mut cache.ground_cache);
-    for &t in &found.inside {
-        if knows(knowledge, t) {
-            return Some(t);
-        }
-    }
-    found.near.iter().find(|&&t| knows(knowledge, t)).copied()
+    route_triangle_scratch(nav, knowledge, point, known_triangle, cache.scratch_mut())
 }
 
 /// A whole-centimetre point inside triangle `t`: its centroid, or failing that its first vertex.
@@ -614,12 +822,19 @@ fn build_access_banks(
     mesh: &GroundMesh,
     chunk_cm: Cm,
     chunk_cells: usize,
-) -> (Vec<BankMemory>, Vec<Vec<BankMemory>>) {
+) -> AccessBankBuild {
     let mut access_banks = Vec::new();
     let mut bank_chunks = vec![Vec::new(); chunk_cells * chunk_cells];
+    let mut bank_chunk_slots = vec![Vec::new(); chunk_cells * chunk_cells];
+    let mut bank_slot_by_halfedge = vec![-1i32; 3 * mesh.triangles];
     let inset = i128::from(config.reach_cm.0.min(50));
     if inset <= 0 {
-        return (access_banks, bank_chunks);
+        return (
+            access_banks,
+            bank_chunks,
+            bank_chunk_slots,
+            bank_slot_by_halfedge,
+        );
     }
     let reach_sq = (i128::from(config.reach_cm.0) * i128::from(config.reach_cm.0)) as u128;
     const SCALE: i128 = 1_000_000;
@@ -681,13 +896,22 @@ fn build_access_banks(
                 triangle: at,
                 minute: Minute::ZERO,
             };
+            let slot = access_banks.len() as u32;
+            bank_slot_by_halfedge[bank.id] = slot as i32;
             let cx = (chunk_cells - 1).min(px.div_euclid(chunk_cm.0).max(0) as usize);
             let cy = (chunk_cells - 1).min(py.div_euclid(chunk_cm.0).max(0) as usize);
-            bank_chunks[cy * chunk_cells + cx].push(bank);
+            let cidx = cy * chunk_cells + cx;
+            bank_chunks[cidx].push(bank);
+            bank_chunk_slots[cidx].push(slot);
             access_banks.push(bank);
         }
     }
-    (access_banks, bank_chunks)
+    (
+        access_banks,
+        bank_chunks,
+        bank_chunk_slots,
+        bank_slot_by_halfedge,
+    )
 }
 
 /// Builds a [`NavMap`] from an existing mesh, ground classes, and chunk links without rebuilding the mesh.
@@ -701,10 +925,60 @@ pub fn build_nav_from_mesh(
     let chunk_cm = config.chunk_cm;
     let chunk_cells = mesh.chunk_cells;
     let slots = compute_slots(&mesh);
-    let (access_banks, bank_chunks) =
+    let (access_banks, bank_chunks, bank_chunk_slots, bank_slot_by_halfedge) =
         build_access_banks(config, terrain, &mesh, chunk_cm, chunk_cells);
-    let bank_index = index_banks(&access_banks, &mesh);
+    let bank_index = index_banks_with_slots(&access_banks, &mesh, &bank_slot_by_halfedge);
     let body_grid = build_body_grid(&bank_index);
+    let mut min_s_by_halfedge = vec![0u32; mesh.triangles * 3];
+    let mut edge_mx2 = vec![0i32; mesh.triangles * 3];
+    let mut edge_my2 = vec![0i32; mesh.triangles * 3];
+    let mut opp_edge = vec![3u8; mesh.triangles * 3];
+    let mut tri_mid_step = vec![0u32; mesh.triangles * 3];
+    for t in 0..mesh.triangles {
+        let base = 3 * t;
+        for e in 0..3 {
+            let next_e = if e == 2 { 0 } else { e + 1 };
+            let r = mesh.tv[base + e] as usize;
+            let l = mesh.tv[base + next_e] as usize;
+            edge_mx2[base + e] = mesh.vx[r] + mesh.vx[l];
+            edge_my2[base + e] = mesh.vy[r] + mesh.vy[l];
+            let nb = mesh.tn[base + e];
+            if nb >= 0 {
+                let nb_base = 3 * (nb as usize);
+                for ne in 0..3 {
+                    if mesh.tn[nb_base + ne] == t as i32 {
+                        opp_edge[base + e] = ne as u8;
+                        break;
+                    }
+                }
+            }
+            let edx = i128::from(mesh.vx[l]) - i128::from(mesh.vx[r]);
+            let edy = i128::from(mesh.vy[l]) - i128::from(mesh.vy[r]);
+            let edge_sq = (edx * edx + edy * edy) as u128;
+            if edge_sq >= 4 {
+                let edge_s = (edge_sq * (CUT_SCALE * CUT_SCALE) as u128).isqrt() as i128;
+                let min_s = (CUT_SCALE * CUT_SCALE + edge_s - 1).div_euclid(edge_s);
+                min_s_by_halfedge[base + e] = min_s as u32;
+            }
+        }
+        let m0x = i64::from(edge_mx2[base]);
+        let m0y = i64::from(edge_my2[base]);
+        let m1x = i64::from(edge_mx2[base + 1]);
+        let m1y = i64::from(edge_my2[base + 1]);
+        let m2x = i64::from(edge_mx2[base + 2]);
+        let m2y = i64::from(edge_my2[base + 2]);
+        tri_mid_step[base] = scaled_dist_ceil(m0x, m0y, m1x, m1y) as u32;
+        tri_mid_step[base + 1] = scaled_dist_ceil(m0x, m0y, m2x, m2y) as u32;
+        tri_mid_step[base + 2] = scaled_dist_ceil(m1x, m1y, m2x, m2y) as u32;
+    }
+    let mut gap_floor_lut = vec![0i64; chunk_cells * chunk_cells];
+    let mut gap_ceil_lut = vec![0i64; chunk_cells * chunk_cells];
+    for dx in 0..chunk_cells {
+        for dy in 0..chunk_cells {
+            gap_floor_lut[dx * chunk_cells + dy] = scaled_dist_floor(0, 0, dx as i64, dy as i64);
+            gap_ceil_lut[dx * chunk_cells + dy] = scaled_dist_ceil(0, 0, dx as i64, dy as i64);
+        }
+    }
     NavMap {
         mesh,
         chunk_cm,
@@ -712,11 +986,28 @@ pub fn build_nav_from_mesh(
         ground,
         access_banks,
         bank_chunks,
+        bank_chunk_slots,
+        bank_slot_by_halfedge,
         bank_index,
         body_grid,
         links,
         slots,
+        min_s_by_halfedge,
+        gap_floor_lut,
+        gap_ceil_lut,
+        edge_mx2,
+        edge_my2,
+        opp_edge,
+        tri_mid_step,
     }
+}
+
+/// Builds a [`NavMap`] moving the mesh, ground classes, and chunk links out of `layout` without cloning.
+pub(crate) fn nav_from_layout_take(config: &ValleyConfig, layout: &mut ValleyLayout) -> NavMap {
+    let mesh = std::mem::replace(&mut layout.mesh, GroundMesh::empty());
+    let ground = std::mem::take(&mut layout.nav_ground);
+    let links = std::mem::replace(&mut layout.chunk_links, ChunkLinks::empty());
+    build_nav_from_mesh(config, &layout.terrain, mesh, ground, links)
 }
 
 /// Builds a [`NavMap`] reusing the mesh already constructed inside a [`ValleyLayout`].
@@ -776,6 +1067,7 @@ pub fn segment_slope(
 }
 
 /// Exact sub-minute duration of a segment, rounded up (`ceil`).
+#[inline]
 pub fn segment_time_units(
     config: &ValleyConfig,
     length_cm: Cm,
@@ -785,19 +1077,68 @@ pub fn segment_time_units(
     speed_cm_per_second: i32,
 ) -> i64 {
     let slowdown = if slope == 1 && uphill {
-        i128::from(config.moderate_slowdown_per_mille.0)
+        i64::from(config.moderate_slowdown_per_mille.0)
     } else if slope == 2 {
         if uphill {
             2_000
         } else {
-            i128::from(config.steep_down_slowdown_per_mille.0)
+            i64::from(config.steep_down_slowdown_per_mille.0)
         }
     } else {
         1_000
     };
-    let num = i128::from(length_cm.0) * i128::from(terrain_percent_of(config, ground)) * slowdown;
-    let den = i128::from(speed_cm_per_second.max(1)) * 100;
-    ((num + den - 1).div_euclid(den)) as i64
+    let len = i64::from(length_cm.0);
+    let pct = i64::from(terrain_percent_of(config, ground));
+    if (0..1_000_000_000).contains(&len) && pct < 10_000 && slowdown < 10_000 {
+        let num = len * pct * slowdown;
+        let den = i64::from(speed_cm_per_second.max(1)) * 100;
+        (num + den - 1).div_euclid(den)
+    } else {
+        let num = i128::from(len) * i128::from(pct) * i128::from(slowdown);
+        let den = i128::from(speed_cm_per_second.max(1)) * 100;
+        ((num + den - 1).div_euclid(den)) as i64
+    }
+}
+
+/// Fast exact rise `height(x1, y1) - height(x0, y0)` on triangle `t`, computing triangle area once.
+#[inline]
+fn triangle_rise(mesh: &GroundMesh, t: usize, x0: i32, y0: i32, x1: i32, y1: i32) -> i32 {
+    let base = 3 * t;
+    let a = mesh.tv[base] as usize;
+    let b = mesh.tv[base + 1] as usize;
+    let c = mesh.tv[base + 2] as usize;
+    let (ax, ay) = (i64::from(mesh.vx[a]), i64::from(mesh.vy[a]));
+    let (bx, by) = (i64::from(mesh.vx[b]), i64::from(mesh.vy[b]));
+    let (cx, cy) = (i64::from(mesh.vx[c]), i64::from(mesh.vy[c]));
+    let (ha, hb, hc) = (
+        i64::from(mesh.vh[a]),
+        i64::from(mesh.vh[b]),
+        i64::from(mesh.vh[c]),
+    );
+    let (p0x, p0y) = (i64::from(x0), i64::from(y0));
+    let (p1x, p1y) = (i64::from(x1), i64::from(y1));
+    let total = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    let max_coord = ax
+        .abs()
+        .max(ay.abs())
+        .max(bx.abs())
+        .max(by.abs())
+        .max(cx.abs())
+        .max(cy.abs());
+    let max_h = ha.abs().max(hb.abs()).max(hc.abs());
+    if total != 0 && max_coord < 1_000_000 && max_h < 1_000_000 {
+        let w0a = (bx - p0x) * (cy - p0y) - (by - p0y) * (cx - p0x);
+        let w0b = (p0x - ax) * (cy - ay) - (p0y - ay) * (cx - ax);
+        let w0c = (bx - ax) * (p0y - ay) - (by - ay) * (p0x - ax);
+        let h0 = (w0a * ha + w0b * hb + w0c * hc).div_euclid(total) as i32;
+        let w1a = (bx - p1x) * (cy - p1y) - (by - p1y) * (cx - p1x);
+        let w1b = (p1x - ax) * (cy - ay) - (p1y - ay) * (cx - ax);
+        let w1c = (bx - ax) * (p1y - ay) - (by - ay) * (p1x - ax);
+        let h1 = (w1a * ha + w1b * hb + w1c * hc).div_euclid(total) as i32;
+        h1 - h0
+    } else {
+        plane_height(mesh, t, x1, y1, false) - plane_height(mesh, t, x0, y0, false)
+    }
 }
 
 /// Rounded-up whole minutes for a segment.
@@ -923,74 +1264,178 @@ pub(crate) fn corridor_of_half(
     within: Option<PieceFilter<'_>>,
     buffers: &mut SearchBuffers,
 ) -> Option<Vec<usize>> {
+    if within.is_some() {
+        corridor_of_half_inner::<true>(
+            mesh, None, knowledge, first, last, from, to, within, buffers,
+        )
+    } else {
+        corridor_of_half_inner::<false>(
+            mesh, None, knowledge, first, last, from, to, within, buffers,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn corridor_of_half_nav(
+    nav: &NavMap,
+    knowledge: &Knowledge,
+    first: usize,
+    last: usize,
+    from: PointHalfCm,
+    to: PointHalfCm,
+    within: Option<PieceFilter<'_>>,
+    buffers: &mut SearchBuffers,
+) -> Option<Vec<usize>> {
+    if within.is_some() {
+        corridor_of_half_inner::<true>(
+            &nav.mesh,
+            Some(nav),
+            knowledge,
+            first,
+            last,
+            from,
+            to,
+            within,
+            buffers,
+        )
+    } else {
+        corridor_of_half_inner::<false>(
+            &nav.mesh,
+            Some(nav),
+            knowledge,
+            first,
+            last,
+            from,
+            to,
+            within,
+            buffers,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn corridor_of_half_inner<const FILTERED: bool>(
+    mesh: &GroundMesh,
+    nav: Option<&NavMap>,
+    knowledge: &Knowledge,
+    first: usize,
+    last: usize,
+    from: PointHalfCm,
+    to: PointHalfCm,
+    within: Option<PieceFilter<'_>>,
+    buffers: &mut SearchBuffers,
+) -> Option<Vec<usize>> {
     let stamp = buffers.prepare(mesh.triangles);
-    buffers.costs[first] = 0;
-    buffers.parents[first] = -1;
-    buffers.px2[first] = from.x2;
-    buffers.py2[first] = from.y2;
-    buffers.seen[first] = stamp;
-    buffers.heap.push(
+    let costs = &mut buffers.costs;
+    let parents = &mut buffers.parents;
+    let in_edge = &mut buffers.in_edge;
+    let seen = &mut buffers.seen;
+    let closed = &mut buffers.closed;
+    seen[first] = stamp;
+    costs[first] = 0;
+    parents[first] = -1;
+    in_edge[first] = 3;
+    let heap = &mut buffers.heap;
+    heap.push(
         first as u32,
         scaled_dist_floor(from.x2, from.y2, to.x2, to.y2),
     );
+    let to_x2 = to.x2;
+    let to_y2 = to.y2;
+    let know_bytes = knowledge.triangles.as_slice();
+    let filter = within;
+    let nav_fast = nav.filter(|n| n.tri_mid_step.len() == mesh.triangles * 3);
 
-    while !buffers.heap.is_empty() {
-        let t = buffers.heap.pop_id() as usize;
-        if buffers.closed[t] == stamp {
+    while !heap.is_empty() {
+        let t = heap.pop_id() as usize;
+        if closed[t] == stamp {
             continue;
         }
-        buffers.closed[t] = stamp;
+        closed[t] = stamp;
         if t == last {
             break;
         }
-        let ptx2 = buffers.px2[t];
-        let pty2 = buffers.py2[t];
-        let base_cost = buffers.costs[t];
+        let base_cost = costs[t];
+        let e_in = in_edge[t] as usize;
+        let tri_base = 3 * t;
         for e in 0..3 {
-            let next_i32 = mesh.tn[3 * t + e];
+            let next_i32 = mesh.tn[tri_base + e];
             if next_i32 < 0 {
                 continue;
             }
             let next = next_i32 as usize;
-            if mesh.area[next] != GROUND_AREA
-                || buffers.closed[next] == stamp
-                || !knows(knowledge, next)
-            {
+            if closed[next] == stamp || ((know_bytes[next >> 3] >> (next & 7)) & 1) == 0 {
                 continue;
             }
-            if let Some(filter) = within
-                && (mesh.chunk[next] != filter.chunk
-                    || filter.labels[filter.slots[next] as usize] != filter.id)
-            {
+            if mesh.area[next] != GROUND_AREA {
                 continue;
             }
-            let a = mesh.tv[3 * t + e] as usize;
-            let b = mesh.tv[3 * t + (e + 1) % 3] as usize;
-            let mx2 = i64::from(mesh.vx[a]) + i64::from(mesh.vx[b]);
-            let my2 = i64::from(mesh.vy[a]) + i64::from(mesh.vy[b]);
-            let step = scaled_dist_ceil(ptx2, pty2, mx2, my2);
+            if FILTERED {
+                let f = filter.expect("FILTERED");
+                if mesh.chunk[next] != f.chunk || f.labels[f.slots[next] as usize] != f.id {
+                    continue;
+                }
+            }
+            let (mx2, my2, step, next_in_edge) = if let Some(nv) = nav_fast {
+                let he = tri_base + e;
+                let mx2 = i64::from(nv.edge_mx2[he]);
+                let my2 = i64::from(nv.edge_my2[he]);
+                let step = if e_in < 3 {
+                    if e_in == e {
+                        0
+                    } else {
+                        i64::from(nv.tri_mid_step[tri_base + (e_in + e - 1)])
+                    }
+                } else {
+                    scaled_dist_ceil(from.x2, from.y2, mx2, my2)
+                };
+                (mx2, my2, step, nv.opp_edge[he])
+            } else {
+                let a = mesh.tv[tri_base + e] as usize;
+                let b = mesh.tv[tri_base + if e == 2 { 0 } else { e + 1 }] as usize;
+                let mx2 = i64::from(mesh.vx[a]) + i64::from(mesh.vx[b]);
+                let my2 = i64::from(mesh.vy[a]) + i64::from(mesh.vy[b]);
+                let (ptx2, pty2) = if e_in < 3 {
+                    let pa = mesh.tv[tri_base + e_in] as usize;
+                    let pb = mesh.tv[tri_base + if e_in == 2 { 0 } else { e_in + 1 }] as usize;
+                    (
+                        i64::from(mesh.vx[pa]) + i64::from(mesh.vx[pb]),
+                        i64::from(mesh.vy[pa]) + i64::from(mesh.vy[pb]),
+                    )
+                } else {
+                    (from.x2, from.y2)
+                };
+                let step = scaled_dist_ceil(ptx2, pty2, mx2, my2);
+                let mut ne = 3u8;
+                for k in 0..3 {
+                    if mesh.tn[3 * next + k] == t as i32 {
+                        ne = k as u8;
+                        break;
+                    }
+                }
+                (mx2, my2, step, ne)
+            };
             let cost = base_cost.saturating_add(step);
-            if buffers.seen[next] != stamp
-                || cost < buffers.costs[next]
-                || (cost == buffers.costs[next] && (t as i32) < buffers.parents[next])
+            if seen[next] != stamp
+                || cost < costs[next]
+                || (cost == costs[next] && (t as i32) < parents[next])
             {
-                buffers.costs[next] = cost;
-                buffers.seen[next] = stamp;
-                buffers.parents[next] = t as i32;
-                buffers.px2[next] = mx2;
-                buffers.py2[next] = my2;
-                let h = scaled_dist_floor(mx2, my2, to.x2, to.y2);
-                buffers.heap.push(next as u32, cost.saturating_add(h));
+                seen[next] = stamp;
+                costs[next] = cost;
+                parents[next] = t as i32;
+                in_edge[next] = next_in_edge;
+                let h = scaled_dist_floor(mx2, my2, to_x2, to_y2);
+                heap.push(next as u32, cost.saturating_add(h));
             }
         }
     }
 
-    if buffers.closed[last] != stamp {
+    if closed[last] != stamp {
         return None;
     }
     let mut corridor = vec![last];
     while *corridor.last().expect("non-empty") != first {
-        let prev = buffers.parents[*corridor.last().expect("non-empty")];
+        let prev = parents[*corridor.last().expect("non-empty")];
         corridor.push(prev as usize);
     }
     corridor.reverse();
@@ -1000,6 +1445,43 @@ pub(crate) fn corridor_of_half(
 /// Shared edge from each corridor triangle to the next, as `(left_vertex, right_vertex)`.
 pub fn portals_of(mesh: &GroundMesh, corridor: &[usize]) -> Vec<(usize, usize)> {
     let mut portals = Vec::with_capacity(corridor.len().saturating_sub(1));
+    portals_of_into(mesh, corridor, &mut portals);
+    portals
+}
+
+fn portals_of_with_min_s(
+    nav: &NavMap,
+    corridor: &[usize],
+    portals: &mut Vec<(usize, usize)>,
+    min_s: &mut Vec<u32>,
+) {
+    let mesh = &nav.mesh;
+    let lut = &nav.min_s_by_halfedge;
+    portals.clear();
+    min_s.clear();
+    let cap = corridor.len().saturating_sub(1);
+    portals.reserve(cap);
+    min_s.reserve(cap);
+    for pair in corridor.windows(2) {
+        let t = pair[0];
+        let next = pair[1] as i32;
+        let base = 3 * t;
+        for e in 0..3 {
+            if mesh.tn[base + e] == next {
+                portals.push((
+                    mesh.tv[base + if e == 2 { 0 } else { e + 1 }] as usize,
+                    mesh.tv[base + e] as usize,
+                ));
+                min_s.push(lut[base + e]);
+                break;
+            }
+        }
+    }
+}
+
+fn portals_of_into(mesh: &GroundMesh, corridor: &[usize], portals: &mut Vec<(usize, usize)>) {
+    portals.clear();
+    portals.reserve(corridor.len().saturating_sub(1));
     for pair in corridor.windows(2) {
         let t = pair[0];
         let next = pair[1] as i32;
@@ -1014,7 +1496,6 @@ pub fn portals_of(mesh: &GroundMesh, corridor: &[usize]) -> Vec<(usize, usize)> 
             }
         }
     }
-    portals
 }
 
 /// Simple stupid funnel algorithm (Mononen): shortest polyline inside `portals` from `from` to `to`.
@@ -1024,7 +1505,22 @@ pub fn funnel(
     from: PointCm,
     to: PointCm,
 ) -> Vec<PointCm> {
-    let mut pts: Vec<(PointCm, PointCm)> = Vec::with_capacity(portals.len() + 2);
+    let mut pts = Vec::new();
+    let mut path = Vec::new();
+    funnel_into(mesh, portals, from, to, &mut pts, &mut path);
+    path
+}
+
+fn funnel_into(
+    mesh: &GroundMesh,
+    portals: &[(usize, usize)],
+    from: PointCm,
+    to: PointCm,
+    pts: &mut Vec<(PointCm, PointCm)>,
+    path: &mut Vec<PointCm>,
+) {
+    pts.clear();
+    pts.reserve(portals.len() + 2);
     pts.push((from, from));
     for &(l, r) in portals {
         pts.push((
@@ -1034,9 +1530,18 @@ pub fn funnel(
     }
     pts.push((to, to));
 
-    let side =
-        |a: PointCm, b: PointCm, c: PointCm| cross_xy(a.x.0, a.y.0, b.x.0, b.y.0, c.x.0, c.y.0);
-    let mut path = vec![from];
+    let side = |a: PointCm, b: PointCm, c: PointCm| {
+        cross_xy_i64(
+            i64::from(a.x.0),
+            i64::from(a.y.0),
+            i64::from(b.x.0),
+            i64::from(b.y.0),
+            i64::from(c.x.0),
+            i64::from(c.y.0),
+        )
+    };
+    path.clear();
+    path.push(from);
     let mut apex = from;
     let mut left = from;
     let mut right = from;
@@ -1089,7 +1594,6 @@ pub fn funnel(
     if *path.last().expect("non-empty") != to {
         path.push(to);
     }
-    path
 }
 
 /// Raw triangle-confined path piece before timing/energy metadata is attached.
@@ -1111,8 +1615,21 @@ pub fn cut_path(
     path: &[PointCm],
 ) -> Vec<CutPiece> {
     let mut pieces = Vec::new();
+    cut_path_into(mesh, corridor, portals, None, path, &mut pieces);
+    pieces
+}
+
+fn cut_path_into(
+    mesh: &GroundMesh,
+    corridor: &[usize],
+    portals: &[(usize, usize)],
+    portal_min_s: Option<&[u32]>,
+    path: &[PointCm],
+    pieces: &mut Vec<CutPiece>,
+) {
+    pieces.clear();
     let Some(&(mut cur)) = path.first() else {
-        return pieces;
+        return;
     };
     let mut ci = 0usize;
     let emit = |pieces: &mut Vec<CutPiece>, cur: &mut PointCm, tri: usize, p: PointCm| {
@@ -1129,65 +1646,113 @@ pub fn cut_path(
     };
 
     for &target in &path[1..] {
-        while ci + 1 < corridor.len()
-            && !triangle_distance_zero(mesh, corridor[ci], target.x.0, target.y.0)
-        {
+        let target_half = PointHalfCm::from_cm(target);
+        while ci + 1 < corridor.len() && !triangle_contains_half(mesh, corridor[ci], target_half) {
             let (l, r) = portals[ci];
-            let ax = i128::from(mesh.vx[r]);
-            let ay = i128::from(mesh.vy[r]);
-            let bx = i128::from(mesh.vx[l]);
-            let by = i128::from(mesh.vy[l]);
-            let da = cross_xy(
-                cur.x.0, cur.y.0, target.x.0, target.y.0, mesh.vx[r], mesh.vy[r],
-            );
-            let db = cross_xy(
-                cur.x.0, cur.y.0, target.x.0, target.y.0, mesh.vx[l], mesh.vy[l],
-            );
+            let ax = i64::from(mesh.vx[r]);
+            let ay = i64::from(mesh.vy[r]);
+            let bx = i64::from(mesh.vx[l]);
+            let by = i64::from(mesh.vy[l]);
             let edx = bx - ax;
             let edy = by - ay;
-            let edge_sq = (edx * edx + edy * edy) as u128;
-            let s_scaled = if edge_sq < 4 {
-                CUT_SCALE / 2
-            } else {
-                let (mut num, mut den) = if da == db {
-                    (1i128, 2i128)
+            let cur_x = i64::from(cur.x.0);
+            let cur_y = i64::from(cur.y.0);
+            let tgt_x = i64::from(target.x.0);
+            let tgt_y = i64::from(target.y.0);
+            let (px, py) = if edx.unsigned_abs() < 1_000_000
+                && edy.unsigned_abs() < 1_000_000
+                && (tgt_x - cur_x).unsigned_abs() < 1_000_000
+                && (tgt_y - cur_y).unsigned_abs() < 1_000_000
+            {
+                let edge_sq = (edx * edx + edy * edy) as u64;
+                let s_scaled = if edge_sq < 4 {
+                    CUT_SCALE as i64 / 2
                 } else {
-                    (da, da - db)
+                    let da = (tgt_x - cur_x) * (ay - cur_y) - (tgt_y - cur_y) * (ax - cur_x);
+                    let db = (tgt_x - cur_x) * (by - cur_y) - (tgt_y - cur_y) * (bx - cur_x);
+                    let (mut num, mut den) = if da == db {
+                        (1i64, 2i64)
+                    } else {
+                        (da, da - db)
+                    };
+                    if den < 0 {
+                        num = -num;
+                        den = -den;
+                    }
+                    let cs = CUT_SCALE as i64;
+                    let raw = if num.unsigned_abs() < 9_000_000_000 {
+                        (num * cs).div_euclid(den)
+                    } else {
+                        ((i128::from(num) * CUT_SCALE).div_euclid(i128::from(den))) as i64
+                    };
+                    let min_s = if let Some(lut) = portal_min_s {
+                        i64::from(lut[ci])
+                    } else {
+                        let edge_s =
+                            ((edge_sq as u128) * (CUT_SCALE * CUT_SCALE) as u128).isqrt() as i64;
+                        ((CUT_SCALE * CUT_SCALE + i128::from(edge_s) - 1)
+                            .div_euclid(i128::from(edge_s))) as i64
+                    };
+                    let max_s = cs - min_s;
+                    raw.clamp(min_s, max_s)
                 };
-                if den < 0 {
-                    num = -num;
-                    den = -den;
-                }
-                let raw = (num * CUT_SCALE).div_euclid(den);
-                let edge_s = (edge_sq * (CUT_SCALE * CUT_SCALE) as u128).isqrt() as i128;
-                let min_s = (CUT_SCALE * CUT_SCALE + edge_s - 1).div_euclid(edge_s);
-                let max_s = CUT_SCALE - min_s;
-                raw.clamp(min_s, max_s)
+                let cs = CUT_SCALE as i64;
+                let px = ax + (2 * s_scaled * edx + cs).div_euclid(2 * cs);
+                let py = ay + (2 * s_scaled * edy + cs).div_euclid(2 * cs);
+                (px as i32, py as i32)
+            } else {
+                let ax = i128::from(ax);
+                let ay = i128::from(ay);
+                let edx = i128::from(edx);
+                let edy = i128::from(edy);
+                let da = cross_xy(
+                    cur.x.0, cur.y.0, target.x.0, target.y.0, mesh.vx[r], mesh.vy[r],
+                );
+                let db = cross_xy(
+                    cur.x.0, cur.y.0, target.x.0, target.y.0, mesh.vx[l], mesh.vy[l],
+                );
+                let edge_sq = (edx * edx + edy * edy) as u128;
+                let s_scaled = if edge_sq < 4 {
+                    CUT_SCALE / 2
+                } else {
+                    let (mut num, mut den) = if da == db {
+                        (1i128, 2i128)
+                    } else {
+                        (da, da - db)
+                    };
+                    if den < 0 {
+                        num = -num;
+                        den = -den;
+                    }
+                    let raw = (num * CUT_SCALE).div_euclid(den);
+                    let edge_s = (edge_sq * (CUT_SCALE * CUT_SCALE) as u128).isqrt() as i128;
+                    let min_s = (CUT_SCALE * CUT_SCALE + edge_s - 1).div_euclid(edge_s);
+                    let max_s = CUT_SCALE - min_s;
+                    raw.clamp(min_s, max_s)
+                };
+                let px = ax + round_div_i128(s_scaled * edx, CUT_SCALE);
+                let py = ay + round_div_i128(s_scaled * edy, CUT_SCALE);
+                (px as i32, py as i32)
             };
-            let px = ax + round_div_i128(s_scaled * edx, CUT_SCALE);
-            let py = ay + round_div_i128(s_scaled * edy, CUT_SCALE);
-            emit(
-                &mut pieces,
-                &mut cur,
-                corridor[ci],
-                PointCm::new(Cm(px as i32), Cm(py as i32)),
-            );
+            emit(pieces, &mut cur, corridor[ci], PointCm::new(Cm(px), Cm(py)));
             ci += 1;
         }
-        emit(&mut pieces, &mut cur, corridor[ci], target);
+        emit(pieces, &mut cur, corridor[ci], target);
     }
-    pieces
 }
 
-fn ensure_pieces<'a>(cache: &'a mut KnowledgeCache, knowledge: &Knowledge) -> &'a mut Pieces {
-    if cache
-        .pieces
-        .as_ref()
-        .is_none_or(|saved| saved.revision != knowledge.revision)
-    {
+fn ensure_pieces<'a>(
+    cache: &'a mut KnowledgeCache,
+    knowledge: &Knowledge,
+    chunk_count: usize,
+) -> &'a mut Pieces {
+    if cache.pieces.as_ref().is_none_or(|saved| {
+        saved.revision != knowledge.revision || saved.chunks.len() != chunk_count
+    }) {
         cache.pieces = Some(Pieces {
             revision: knowledge.revision,
-            chunks: BTreeMap::new(),
+            chunks: vec![None; chunk_count],
+            chunk_edges: vec![None; chunk_count],
         });
     }
     cache.pieces.as_mut().expect("initialized above")
@@ -1238,10 +1803,10 @@ fn chunk_pieces<'a>(
     pieces: &'a mut Pieces,
     c: usize,
 ) -> &'a [i32] {
-    pieces
-        .chunks
-        .entry(c)
-        .or_insert_with(|| compute_chunk_pieces(&nav.mesh, &nav.slots, knowledge, c))
+    if pieces.chunks[c].is_none() {
+        pieces.chunks[c] = Some(compute_chunk_pieces(&nav.mesh, &nav.slots, knowledge, c));
+    }
+    pieces.chunks[c].as_deref().expect("initialized above")
 }
 
 /// The piece of known walkable ground inside its chunk containing triangle `t`, or `-1`.
@@ -1259,7 +1824,7 @@ pub fn piece_of_cached(
     cache: &mut KnowledgeCache,
 ) -> i32 {
     let c = nav.mesh.chunk[t] as usize;
-    let pieces = ensure_pieces(cache, knowledge);
+    let pieces = ensure_pieces(cache, knowledge, nav.chunk_cells * nav.chunk_cells);
     let labels = chunk_pieces(nav, knowledge, pieces, c);
     labels[nav.slots[t] as usize]
 }
@@ -1280,7 +1845,21 @@ pub fn carry_pieces(
         return;
     }
     for &t in added {
-        saved.chunks.remove(&(nav.mesh.chunk[t] as usize));
+        let c = nav.mesh.chunk[t] as usize;
+        if let Some(slot) = saved.chunks.get_mut(c) {
+            *slot = None;
+        }
+        if let Some(edge_slot) = saved.chunk_edges.get_mut(c) {
+            *edge_slot = None;
+        }
+        let ls = nav.links.start[c] as usize;
+        let le = nav.links.start[c + 1] as usize;
+        for &n_i32 in &nav.links.chunk[ls..le] {
+            let n = n_i32 as usize;
+            if let Some(edge_slot) = saved.chunk_edges.get_mut(n) {
+                *edge_slot = None;
+            }
+        }
     }
     saved.revision = after_revision;
 }
@@ -1296,6 +1875,18 @@ pub fn piece_chain(
     piece_chain_cached(nav, knowledge, first, last, &mut cache)
 }
 
+/// Cached variant of [`piece_chain`] reusing `shared.chain_buffers`.
+pub fn piece_chain_scratch(
+    nav: &NavMap,
+    knowledge: &Knowledge,
+    first: usize,
+    last: usize,
+    cache: &mut KnowledgeCache,
+    shared: &mut SharedNavScratch,
+) -> Option<Vec<usize>> {
+    piece_chain_inner(nav, knowledge, first, last, cache, shared)
+}
+
 /// Cached variant of [`piece_chain`].
 pub fn piece_chain_cached(
     nav: &NavMap,
@@ -1304,21 +1895,26 @@ pub fn piece_chain_cached(
     last: usize,
     cache: &mut KnowledgeCache,
 ) -> Option<Vec<usize>> {
+    let mut local = cache.local_scratch.take().unwrap_or_default();
+    let res = piece_chain_scratch(nav, knowledge, first, last, cache, &mut local);
+    cache.local_scratch = Some(local);
+    res
+}
+
+fn piece_chain_inner(
+    nav: &NavMap,
+    knowledge: &Knowledge,
+    first: usize,
+    last: usize,
+    cache: &mut KnowledgeCache,
+    shared: &mut SharedNavScratch,
+) -> Option<Vec<usize>> {
     let mesh = &nav.mesh;
     let links = &nav.links;
-    let cells = mesh.chunk_cells as i64;
+    let cells_u = mesh.chunk_cells;
+    let chunk_count = mesh.chunk_cells * mesh.chunk_cells;
     let slots = &nav.slots;
-    if cache
-        .pieces
-        .as_ref()
-        .is_none_or(|saved| saved.revision != knowledge.revision)
-    {
-        cache.pieces = Some(Pieces {
-            revision: knowledge.revision,
-            chunks: BTreeMap::new(),
-        });
-    }
-    let pieces = cache.pieces.as_mut().expect("initialized above");
+    let pieces = ensure_pieces(cache, knowledge, chunk_count);
     let c_first = mesh.chunk[first] as usize;
     let from = chunk_pieces(nav, knowledge, pieces, c_first)[slots[first] as usize];
     let c_last = mesh.chunk[last] as usize;
@@ -1330,98 +1926,114 @@ pub fn piece_chain_cached(
         return Some(vec![from as usize]);
     }
 
-    let gap_floor = |a: i64, b: i64| -> i64 {
-        let ax = a.rem_euclid(cells);
-        let ay = a.div_euclid(cells);
-        let bx = b.rem_euclid(cells);
-        let by = b.div_euclid(cells);
-        scaled_dist_floor(ax, ay, bx, by)
+    let gap_floor = |a: usize, b: usize| -> i64 {
+        let dx = (a % cells_u).abs_diff(b % cells_u);
+        let dy = (a / cells_u).abs_diff(b / cells_u);
+        nav.gap_floor_lut[dx * cells_u + dy]
     };
-    let gap_ceil = |a: i64, b: i64| -> i64 {
-        let ax = a.rem_euclid(cells);
-        let ay = a.div_euclid(cells);
-        let bx = b.rem_euclid(cells);
-        let by = b.div_euclid(cells);
-        scaled_dist_ceil(ax, ay, bx, by)
+    let gap_ceil = |a: usize, b: usize| -> i64 {
+        let dx = (a % cells_u).abs_diff(b % cells_u);
+        let dy = (a / cells_u).abs_diff(b / cells_u);
+        nav.gap_ceil_lut[dx * cells_u + dy]
     };
 
-    let buffers = &mut cache.chain_buffers;
+    let buffers = &mut shared.search_buffers;
     let stamp = buffers.prepare(mesh.triangles);
+    let costs = &mut buffers.costs;
+    let parents = &mut buffers.parents;
+    let seen = &mut buffers.seen;
+    let closed = &mut buffers.closed;
+    let heap = &mut buffers.heap;
     let from_u = from as usize;
     let to_u = to as usize;
-    let goal = i64::from(mesh.chunk[to_u]);
-    buffers.costs[from_u] = 0;
-    buffers.parents[from_u] = -1;
-    buffers.seen[from_u] = stamp;
-    buffers
-        .heap
-        .push(from as u32, gap_floor(i64::from(mesh.chunk[from_u]), goal));
+    let goal = mesh.chunk[to_u] as usize;
+    seen[from_u] = stamp;
+    costs[from_u] = 0;
+    parents[from_u] = -1;
+    heap.push(from as u32, gap_floor(mesh.chunk[from_u] as usize, goal));
 
-    while !buffers.heap.is_empty() {
-        let p = buffers.heap.pop_id() as usize;
-        if buffers.closed[p] == stamp {
+    while !heap.is_empty() {
+        let p = heap.pop_id() as usize;
+        if closed[p] == stamp {
             continue;
         }
-        buffers.closed[p] = stamp;
+        closed[p] = stamp;
         if p == to_u {
             break;
         }
         let c = mesh.chunk[p] as usize;
-        let base_cost = buffers.costs[p];
-        pieces
-            .chunks
-            .entry(c)
-            .or_insert_with(|| compute_chunk_pieces(mesh, slots, knowledge, c));
-        let link_start = links.start[c] as usize;
-        let link_end = links.start[c + 1] as usize;
-        for k in link_start..link_end {
-            let n = links.chunk[k] as usize;
-            pieces
-                .chunks
-                .entry(n)
-                .or_insert_with(|| compute_chunk_pieces(mesh, slots, knowledge, n));
-            let here = &pieces.chunks[&c];
-            let there = &pieces.chunks[&n];
-            let step = gap_ceil(c as i64, n as i64);
-            let cost = base_cost.saturating_add(step);
-            let ps = links.pair_start[k] as usize;
-            let pe = links.pair_start[k + 1] as usize;
-            for j in ps..pe {
-                let t = links.pairs[2 * j] as usize;
-                if here[slots[t] as usize] != p as i32 {
-                    continue;
+        let base_cost = costs[p];
+        if pieces.chunk_edges[c].is_none() {
+            if pieces.chunks[c].is_none() {
+                pieces.chunks[c] = Some(compute_chunk_pieces(mesh, slots, knowledge, c));
+            }
+            let link_start = links.start[c] as usize;
+            let link_end = links.start[c + 1] as usize;
+            for &n_i32 in &links.chunk[link_start..link_end] {
+                let n = n_i32 as usize;
+                if pieces.chunks[n].is_none() {
+                    pieces.chunks[n] = Some(compute_chunk_pieces(mesh, slots, knowledge, n));
                 }
-                let u = links.pairs[2 * j + 1] as usize;
-                let q = there[slots[u] as usize];
-                if q < 0 {
-                    continue;
+            }
+            let here = pieces.chunks[c].as_deref().expect("initialized");
+            let mut edges = Vec::new();
+            for k in link_start..link_end {
+                let n = links.chunk[k] as usize;
+                let there = pieces.chunks[n].as_deref().expect("initialized");
+                let ps = links.pair_start[k] as usize;
+                let pe = links.pair_start[k + 1] as usize;
+                for j in ps..pe {
+                    let t = links.pairs[2 * j] as usize;
+                    let fp = here[slots[t] as usize];
+                    if fp < 0 {
+                        continue;
+                    }
+                    let u = links.pairs[2 * j + 1] as usize;
+                    let tq = there[slots[u] as usize];
+                    if tq < 0 {
+                        continue;
+                    }
+                    edges.push((fp, tq, n as u16));
                 }
-                let q_u = q as usize;
-                if buffers.closed[q_u] == stamp {
-                    continue;
-                }
-                if buffers.seen[q_u] != stamp
-                    || cost < buffers.costs[q_u]
-                    || (cost == buffers.costs[q_u] && (p as i32) < buffers.parents[q_u])
-                {
-                    buffers.costs[q_u] = cost;
-                    buffers.seen[q_u] = stamp;
-                    buffers.parents[q_u] = p as i32;
-                    let h = gap_floor(n as i64, goal);
-                    buffers.heap.push(q as u32, cost.saturating_add(h));
-                }
+            }
+            edges.sort_unstable();
+            edges.dedup();
+            pieces.chunk_edges[c] = Some(edges);
+        }
+        let edges = pieces.chunk_edges[c].as_deref().expect("initialized");
+        let p_i32 = p as i32;
+        let start_idx = edges.partition_point(|&(fp, _, _)| fp < p_i32);
+        for &(fp, q, n_u16) in &edges[start_idx..] {
+            if fp != p_i32 {
+                break;
+            }
+            let q_u = q as usize;
+            if closed[q_u] == stamp {
+                continue;
+            }
+            let n = n_u16 as usize;
+            let cost = base_cost.saturating_add(gap_ceil(c, n));
+            if seen[q_u] != stamp
+                || cost < costs[q_u]
+                || (cost == costs[q_u] && p_i32 < parents[q_u])
+            {
+                seen[q_u] = stamp;
+                costs[q_u] = cost;
+                parents[q_u] = p_i32;
+                let h = gap_floor(n, goal);
+                heap.push(q as u32, cost.saturating_add(h));
             }
         }
     }
 
-    if buffers.closed[to_u] != stamp {
+    if closed[to_u] != stamp {
         return None;
     }
     let mut chain = Vec::new();
     let mut cur = to;
     while cur >= 0 {
         chain.push(cur as usize);
-        cur = buffers.parents[cur as usize];
+        cur = parents[cur as usize];
     }
     chain.reverse();
     Some(chain)
@@ -1529,7 +2141,7 @@ pub fn steered_corridor(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn steered_corridor_cached(
+pub fn steered_corridor_scratch(
     nav: &NavMap,
     knowledge: &Knowledge,
     chain: &[usize],
@@ -1538,20 +2150,13 @@ pub fn steered_corridor_cached(
     from: PointCm,
     to: PointCm,
     cache: &mut KnowledgeCache,
+    shared: &mut SharedNavScratch,
 ) -> Vec<usize> {
     let mesh = &nav.mesh;
     let links = &nav.links;
     let slots = &nav.slots;
-    if cache
-        .pieces
-        .as_ref()
-        .is_none_or(|saved| saved.revision != knowledge.revision)
-    {
-        cache.pieces = Some(Pieces {
-            revision: knowledge.revision,
-            chunks: BTreeMap::new(),
-        });
-    }
+    let chunk_count = mesh.chunk_cells * mesh.chunk_cells;
+    let pieces = ensure_pieces(cache, knowledge, chunk_count);
     let mut corridor = Vec::new();
     let mut entry = PointHalfCm::from_cm(from);
     let to_half = PointHalfCm::from_cm(to);
@@ -1560,11 +2165,9 @@ pub fn steered_corridor_cached(
     for i in 0..chain.len() {
         let id = chain[i] as i32;
         let c = mesh.chunk[chain[i]] as usize;
-        let pieces = cache.pieces.as_mut().expect("initialized above");
-        pieces
-            .chunks
-            .entry(c)
-            .or_insert_with(|| compute_chunk_pieces(mesh, slots, knowledge, c));
+        if pieces.chunks[c].is_none() {
+            pieces.chunks[c] = Some(compute_chunk_pieces(mesh, slots, knowledge, c));
+        }
 
         let mut exit = to_half;
         let mut exit_triangle = last;
@@ -1572,12 +2175,11 @@ pub fn steered_corridor_cached(
         if i + 1 < chain.len() {
             let next_id = chain[i + 1] as i32;
             let n = mesh.chunk[chain[i + 1]] as usize;
-            pieces
-                .chunks
-                .entry(n)
-                .or_insert_with(|| compute_chunk_pieces(mesh, slots, knowledge, n));
-            let here = &pieces.chunks[&c];
-            let there = &pieces.chunks[&n];
+            if pieces.chunks[n].is_none() {
+                pieces.chunks[n] = Some(compute_chunk_pieces(mesh, slots, knowledge, n));
+            }
+            let here = pieces.chunks[c].as_deref().expect("initialized");
+            let there = pieces.chunks[n].as_deref().expect("initialized");
             let mut best: Option<RationalSq> = None;
             let link_start = links.start[c] as usize;
             let link_end = links.start[c + 1] as usize;
@@ -1613,13 +2215,28 @@ pub fn steered_corridor_cached(
             }
         }
 
-        let here = &cache.pieces.as_ref().expect("initialized above").chunks[&c];
+        let here = pieces.chunks[c].as_deref().expect("initialized");
         let stretch = line_corridor_half(mesh, entry_triangle, exit_triangle, entry, exit, |t| {
             mesh.chunk[t] == c as i32 && here[slots[t] as usize] == id
         })
         .unwrap_or_else(|| {
-            corridor_of_half(
-                mesh,
+            let chunk_full = knowledge
+                .fully_known
+                .as_ref()
+                .is_some_and(|flags| flags[c] != 0);
+            let key = (
+                entry_triangle as u32,
+                exit_triangle as u32,
+                entry.x2 as i32,
+                entry.y2 as i32,
+                exit.x2 as i32,
+                exit.y2 as i32,
+            );
+            if chunk_full && let Some(cached) = shared.full_chunk_corridors.get(&key) {
+                return cached.clone();
+            }
+            let built = corridor_of_half_nav(
+                nav,
                 knowledge,
                 entry_triangle,
                 exit_triangle,
@@ -1631,15 +2248,38 @@ pub fn steered_corridor_cached(
                     slots,
                     id,
                 }),
-                &mut cache.search_buffers,
+                &mut shared.search_buffers,
             )
-            .expect("linked piece chain guarantees an in-piece corridor")
+            .expect("linked piece chain guarantees an in-piece corridor");
+            if chunk_full && shared.full_chunk_corridors.len() < 8_192 {
+                shared.full_chunk_corridors.insert(key, built.clone());
+            }
+            built
         });
         corridor.extend(stretch);
         entry = exit;
         entry_triangle = across;
     }
     corridor
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn steered_corridor_cached(
+    nav: &NavMap,
+    knowledge: &Knowledge,
+    chain: &[usize],
+    first: usize,
+    last: usize,
+    from: PointCm,
+    to: PointCm,
+    cache: &mut KnowledgeCache,
+) -> Vec<usize> {
+    let mut local = cache.local_scratch.take().unwrap_or_default();
+    let res = steered_corridor_scratch(
+        nav, knowledge, chain, first, last, from, to, cache, &mut local,
+    );
+    cache.local_scratch = Some(local);
+    res
 }
 
 /// Plans a new corridor over known ground: straight if unobstructed and known, else steered along pieces.
@@ -1655,6 +2295,21 @@ pub fn plan_corridor(
     plan_corridor_cached(nav, knowledge, first, last, from, to, &mut cache)
 }
 
+/// Cached variant of [`plan_corridor`] reusing `shared`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_corridor_scratch(
+    nav: &NavMap,
+    knowledge: &Knowledge,
+    first: usize,
+    last: usize,
+    from: PointCm,
+    to: PointCm,
+    cache: &mut KnowledgeCache,
+    shared: &mut SharedNavScratch,
+) -> Option<CorridorPlan> {
+    plan_corridor_inner(nav, knowledge, first, last, from, to, cache, shared)
+}
+
 /// Cached variant of [`plan_corridor`].
 pub fn plan_corridor_cached(
     nav: &NavMap,
@@ -1665,8 +2320,26 @@ pub fn plan_corridor_cached(
     to: PointCm,
     cache: &mut KnowledgeCache,
 ) -> Option<CorridorPlan> {
-    let comp = known_components(nav, knowledge, cache);
-    if comp.component_of(first) != comp.component_of(last) || comp.component_of(first) < 0 {
+    let mut local = cache.local_scratch.take().unwrap_or_default();
+    let res = plan_corridor_scratch(nav, knowledge, first, last, from, to, cache, &mut local);
+    cache.local_scratch = Some(local);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_corridor_inner(
+    nav: &NavMap,
+    knowledge: &Knowledge,
+    first: usize,
+    last: usize,
+    from: PointCm,
+    to: PointCm,
+    cache: &mut KnowledgeCache,
+    shared: &mut SharedNavScratch,
+) -> Option<CorridorPlan> {
+    let comp = known_components_ref(nav, knowledge, cache);
+    let c_first = comp.component_of(first);
+    if c_first != comp.component_of(last) || c_first < 0 {
         return None;
     }
     if let Some(straight) = line_corridor(&nav.mesh, first, last, from, to, |t| {
@@ -1677,9 +2350,11 @@ pub fn plan_corridor_cached(
             plan: PlanKind::Straight,
         });
     }
-    let chain = piece_chain_cached(nav, knowledge, first, last, cache)?;
+    let chain = piece_chain_scratch(nav, knowledge, first, last, cache, shared)?;
+    let corridor =
+        steered_corridor_scratch(nav, knowledge, &chain, first, last, from, to, cache, shared);
     Some(CorridorPlan {
-        corridor: steered_corridor_cached(nav, knowledge, &chain, first, last, from, to, cache),
+        corridor,
         plan: PlanKind::Steered,
     })
 }
@@ -1729,28 +2404,36 @@ pub fn known_route_with_rates(
             &mut owned_cache
         }
     };
-    let first = route_triangle_cached(nav, knowledge, from, from_triangle, kcache)?;
-    let last = route_triangle_cached(nav, knowledge, to, to_triangle, kcache)?;
+    let mut local = kcache.local_scratch.take().unwrap_or_default();
+    let first = route_triangle_scratch(nav, knowledge, from, from_triangle, &mut local)?;
+    let last = route_triangle_scratch(nav, knowledge, to, to_triangle, &mut local)?;
     if from == to {
+        kcache.local_scratch = Some(local);
         return Some(Route::empty());
     }
-    let comp = known_components(nav, knowledge, kcache);
-    if comp.component_of(first) != comp.component_of(last) {
+    let (c_first, c_last) = {
+        let comp = known_components_ref(nav, knowledge, kcache);
+        (comp.component_of(first), comp.component_of(last))
+    };
+    if c_first != c_last {
+        kcache.local_scratch = Some(local);
         return None;
     }
-    let corridor = corridor_of_half(
-        &nav.mesh,
+    let corridor = corridor_of_half_nav(
+        nav,
         knowledge,
         first,
         last,
         PointHalfCm::from_cm(from),
         PointHalfCm::from_cm(to),
         None,
-        &mut kcache.search_buffers,
-    )?;
-    Some(corridor_route_with_rates(
-        nav, config, rates, load_kg, &corridor, from, to,
-    ))
+        &mut local.search_buffers,
+    );
+    let res = corridor.map(|c| {
+        corridor_route_with_rates_scratch(nav, config, rates, load_kg, &c, from, to, &mut local)
+    });
+    kcache.local_scratch = Some(local);
+    res
 }
 
 /// Funnel-smoothed, slope-timed route along `corridor` using config-level walking energy rates.
@@ -1773,6 +2456,21 @@ pub fn corridor_route(
     )
 }
 
+/// Funnel-smoothed, slope-timed route along `corridor` reusing `shared` scratch vectors.
+#[allow(clippy::too_many_arguments)]
+pub fn corridor_route_with_rates_scratch(
+    nav: &NavMap,
+    config: &ValleyConfig,
+    rates: WalkEnergyRates,
+    load_kg: Kg,
+    corridor: &[usize],
+    from: PointCm,
+    to: PointCm,
+    shared: &mut SharedNavScratch,
+) -> Route {
+    corridor_route_with_rates_inner(nav, config, rates, load_kg, corridor, from, to, shared)
+}
+
 /// Funnel-smoothed, slope-timed route along `corridor` using explicit walking energy rates.
 pub fn corridor_route_with_rates(
     nav: &NavMap,
@@ -1783,33 +2481,71 @@ pub fn corridor_route_with_rates(
     from: PointCm,
     to: PointCm,
 ) -> Route {
+    let mut scratch = SharedNavScratch::default();
+    corridor_route_with_rates_scratch(
+        nav,
+        config,
+        rates,
+        load_kg,
+        corridor,
+        from,
+        to,
+        &mut scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn corridor_route_with_rates_inner(
+    nav: &NavMap,
+    config: &ValleyConfig,
+    rates: WalkEnergyRates,
+    load_kg: Kg,
+    corridor: &[usize],
+    from: PointCm,
+    to: PointCm,
+    shared: &mut SharedNavScratch,
+) -> Route {
     if from == to {
         return Route::empty();
     }
     let mesh = &nav.mesh;
-    let portals = portals_of(mesh, corridor);
-    let path = funnel(mesh, &portals, from, to);
+    portals_of_with_min_s(nav, corridor, &mut shared.portals, &mut shared.portal_min_s);
+    funnel_into(
+        mesh,
+        &shared.portals,
+        from,
+        to,
+        &mut shared.funnel_pts,
+        &mut shared.funnel_path,
+    );
+    cut_path_into(
+        mesh,
+        corridor,
+        &shared.portals,
+        Some(&shared.portal_min_s),
+        &shared.funnel_path,
+        &mut shared.cut_pieces,
+    );
     let speed = loaded_speed(config, load_kg);
-    let mut segments = Vec::new();
+    let mut segments = Vec::with_capacity(shared.cut_pieces.len());
     let mut time_units = 0i64;
     let mut energy = 0i128;
 
-    for piece in cut_path(mesh, corridor, &portals, &path) {
-        let length_cm = distance(
-            PointCm::new(Cm(piece.x0), Cm(piece.y0)),
-            PointCm::new(Cm(piece.x1), Cm(piece.y1)),
-        );
+    for &piece in &shared.cut_pieces {
+        let dx = i64::from(piece.x1) - i64::from(piece.x0);
+        let dy = i64::from(piece.y1) - i64::from(piece.y0);
+        let length_cm = Cm(((dx * dx + dy * dy) as u64).isqrt() as i32);
         if length_cm.0 == 0 {
             continue;
         }
-        let (slope, uphill) =
-            segment_slope(mesh, piece.x0, piece.y0, piece.x1, piece.y1, piece.triangle);
+        let rise = triangle_rise(mesh, piece.triangle, piece.x0, piece.y0, piece.x1, piece.y1);
+        let (slope, uphill) = slope_class(rise, length_cm);
         let ground = nav.ground[piece.triangle];
         let duration = segment_time_units(config, length_cm, slope, uphill, ground, speed);
         let energy_per_hour = segment_energy_rate_for(rates, slope, uphill);
         let kcal = Kcal(
-            ((i128::from(energy_per_hour.0) * i128::from(duration))
-                .div_euclid(60 * i128::from(TIME_UNITS_PER_MINUTE))) as i32,
+            ((i64::from(energy_per_hour.0) * duration).div_euclid(60 * TIME_UNITS_PER_MINUTE))
+                as i32,
         );
         segments.push(RouteSegment {
             x0: piece.x0,
@@ -1897,10 +2633,15 @@ fn touches_unknown(mesh: &GroundMesh, knowledge: &Knowledge, t: usize) -> bool {
     false
 }
 
+pub(crate) fn compute_components_pub(nav: &NavMap, knowledge: &Knowledge) -> Components {
+    compute_components(nav, knowledge)
+}
+
 fn compute_components(nav: &NavMap, knowledge: &Knowledge) -> Components {
     let mesh = &nav.mesh;
     let mut parent = vec![-1i32; mesh.triangles];
     let mut frontier = BTreeSet::new();
+    let mut frontier_bits = vec![0u8; knowledge_bytes(mesh.triangles)];
     let mut todo = Vec::new();
     for root in 0..mesh.triangles {
         if parent[root] >= 0 || mesh.area[root] != GROUND_AREA || !knows(knowledge, root) {
@@ -1915,6 +2656,7 @@ fn compute_components(nav: &NavMap, knowledge: &Knowledge) -> Components {
             idx += 1;
             if touches_unknown(mesh, knowledge, t) {
                 frontier.insert(t);
+                frontier_bits[t >> 3] |= 1u8 << (t & 7);
             }
             for e in 0..3 {
                 let next_i32 = mesh.tn[3 * t + e];
@@ -1934,23 +2676,34 @@ fn compute_components(nav: &NavMap, knowledge: &Knowledge) -> Components {
         revision: knowledge.revision,
         parent,
         frontier,
+        frontier_bits,
     }
 }
 
-/// Returns the cached [`Components`] for `knowledge`, rebuilding only when its revision changed.
+/// Borrows the cached [`Components`] for `knowledge`, rebuilding only when its revision changed.
+pub fn known_components_ref<'a>(
+    nav: &NavMap,
+    knowledge: &Knowledge,
+    cache: &'a mut KnowledgeCache,
+) -> &'a Components {
+    let needs_build = cache
+        .components
+        .as_ref()
+        .is_none_or(|saved| saved.revision != knowledge.revision);
+    if needs_build {
+        let built = compute_components(nav, knowledge);
+        cache.components = Some(built);
+    }
+    cache.components.as_ref().expect("initialized above")
+}
+
+/// Returns a cloned copy of the cached [`Components`] for `knowledge`, rebuilding only when its revision changed.
 pub fn known_components(
     nav: &NavMap,
     knowledge: &Knowledge,
     cache: &mut KnowledgeCache,
 ) -> Components {
-    if let Some(saved) = &cache.components
-        && saved.revision == knowledge.revision
-    {
-        return saved.clone();
-    }
-    let built = compute_components(nav, knowledge);
-    cache.components = Some(built.clone());
-    built
+    known_components_ref(nav, knowledge, cache).clone()
 }
 
 /// Incrementally updates cached components after `added` triangles are learnt.
@@ -1959,6 +2712,19 @@ pub fn carry_components(
     after: &Knowledge,
     cache: &mut KnowledgeCache,
     added: &[usize],
+) {
+    let mut scratch = SharedNavScratch::default();
+    carry_components_scratch(nav, after, cache, added, &mut scratch);
+}
+
+/// Incrementally updates cached components using `shared`'s stamp buffer and `frontier_bits` to skip
+/// duplicate rechecks and unchanged `BTreeSet` operations.
+pub fn carry_components_scratch(
+    nav: &NavMap,
+    after: &Knowledge,
+    cache: &mut KnowledgeCache,
+    added: &[usize],
+    shared: &mut SharedNavScratch,
 ) {
     let Some(saved) = cache.components.as_mut() else {
         return;
@@ -1994,41 +2760,72 @@ pub fn carry_components(
             }
         }
     }
-    let recheck = |t: usize, parent: &[i32], frontier: &mut BTreeSet<usize>| {
+    let stamp = shared.next_carry_stamp(mesh.triangles);
+    let stamps = &mut shared.carry_stamp;
+    let recheck = |t: usize,
+                   parent: &[i32],
+                   frontier: &mut BTreeSet<usize>,
+                   frontier_bits: &mut [u8],
+                   stamps: &mut [u32]| {
+        if stamps[t] == stamp {
+            return;
+        }
+        stamps[t] = stamp;
         if parent[t] < 0 {
             return;
         }
-        if touches_unknown(mesh, after, t) {
-            frontier.insert(t);
-        } else {
-            frontier.remove(&t);
+        let byte = &mut frontier_bits[t >> 3];
+        let mask = 1u8 << (t & 7);
+        let was_in = (*byte & mask) != 0;
+        let now_in = touches_unknown(mesh, after, t);
+        if now_in != was_in {
+            if now_in {
+                *byte |= mask;
+                frontier.insert(t);
+            } else {
+                *byte &= !mask;
+                frontier.remove(&t);
+            }
         }
     };
     for &t in added {
-        recheck(t, &saved.parent, &mut saved.frontier);
+        recheck(
+            t,
+            &saved.parent,
+            &mut saved.frontier,
+            &mut saved.frontier_bits,
+            stamps,
+        );
         for e in 0..3 {
             let next = mesh.tn[3 * t + e];
             if next >= 0 {
-                recheck(next as usize, &saved.parent, &mut saved.frontier);
+                recheck(
+                    next as usize,
+                    &saved.parent,
+                    &mut saved.frontier,
+                    &mut saved.frontier_bits,
+                    stamps,
+                );
             }
         }
     }
     saved.revision = after.revision;
 }
 
-/// Nearest reachable known walkable triangle adjacent to an unknown triangle.
-pub fn nearest_frontier(
+/// Nearest reachable known walkable triangle adjacent to an unknown triangle, reusing `shared`.
+pub fn nearest_frontier_scratch(
     nav: &NavMap,
     knowledge: &Knowledge,
     from: PointCm,
     cache: &mut KnowledgeCache,
+    shared: &mut SharedNavScratch,
 ) -> Option<PointCm> {
     let key = (from.x.0, from.y.0, knowledge.revision);
     if let Some(&saved) = cache.frontier_cache.get(&key) {
         return saved;
     }
-    let first = route_triangle_cached(nav, knowledge, from, None, cache)?;
-    let components = known_components(nav, knowledge, cache);
+    let first = route_triangle_scratch(nav, knowledge, from, None, shared)?;
+    let components = known_components_ref(nav, knowledge, cache);
     let label = components.component_of(first);
     let mut best: Option<PointCm> = None;
     let mut best_sq = u64::MAX;
@@ -2047,6 +2844,19 @@ pub fn nearest_frontier(
     }
     cache.frontier_cache.insert(key, best);
     best
+}
+
+/// Nearest reachable known walkable triangle adjacent to an unknown triangle.
+pub fn nearest_frontier(
+    nav: &NavMap,
+    knowledge: &Knowledge,
+    from: PointCm,
+    cache: &mut KnowledgeCache,
+) -> Option<PointCm> {
+    let mut local = cache.local_scratch.take().unwrap_or_default();
+    let res = nearest_frontier_scratch(nav, knowledge, from, cache, &mut local);
+    cache.local_scratch = Some(local);
+    res
 }
 
 #[cfg(test)]

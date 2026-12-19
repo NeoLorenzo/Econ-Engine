@@ -8,7 +8,7 @@ use crate::forager::next_hungry;
 use crate::geometry::distance_sq;
 use crate::lifecycle::age_of;
 use crate::nature::person_config;
-use crate::tasks::position_at;
+use crate::tasks::position_at_map;
 use crate::units::{Kcal, Minute, Ml};
 
 /// Event emitted when a mother nurses one of her children.
@@ -45,13 +45,13 @@ pub fn mother_in_reach(state: &ValleyState, child: &Forager, minute: Minute) -> 
     {
         return None;
     }
-    let a = position_at(
+    let a = position_at_map(
         &state.route_paths,
         mother.position,
         mother.task.as_ref(),
         minute,
     );
-    let b = position_at(
+    let b = position_at_map(
         &state.route_paths,
         child.position,
         child.task.as_ref(),

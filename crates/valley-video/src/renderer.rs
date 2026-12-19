@@ -4,11 +4,13 @@ use std::path::Path;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 use valley_core::calendar::{day_of, day_of_year, is_daylight, season_of, year_of};
 use valley_core::config::ValleyConfig;
-use valley_core::engine::{ValleyState, advance_valley, create_valley};
+use valley_core::engine::{
+    ValleyState, ValleyWorkspace, advance_valley_with_cache, create_valley_with_shore,
+};
 use valley_core::growth::{age_milli, age_years};
 use valley_core::places::capacity_of;
 use valley_core::stores::store_kcal;
-use valley_core::tasks::{TaskKind, position_at};
+use valley_core::tasks::TaskKind;
 use valley_core::terrain::{DIRT, STONE, Terrain};
 use valley_core::units::{Cm, MINUTES_PER_DAY, Minute};
 use valley_core::view::PlaceKind;
@@ -546,7 +548,7 @@ impl ValleyRenderer {
             if let Some(task) = &p.task
                 && task.kind == TaskKind::Walk
                 && let Some(rid) = task.route_id
-                && let Some(route) = state.route_paths.get(rid)
+                && let Some(route) = state.route_paths.get(&rid)
                 && !route.segments.is_empty()
             {
                 let mut pb = PathBuilder::new();
@@ -668,7 +670,7 @@ impl ValleyRenderer {
             if years < 15 {
                 under_15 += 1;
             }
-            let pos = position_at(
+            let pos = valley_core::tasks::position_at_map(
                 &state.route_paths,
                 p.position,
                 p.task.as_ref(),
@@ -1020,15 +1022,17 @@ pub fn render_valley_mp4(
 ) -> Result<(u32, u64), VideoError> {
     let video_cfg = config.video_config()?;
     let valley_cfg = config.valley_config()?;
-    let mut state = create_valley(valley_cfg)
+    let mut state = create_valley_with_shore(valley_cfg, true)
         .map_err(|e| VideoError::InvalidConfig(format!("create_valley failed: {e}")))?;
     state.record_events = false;
     let renderer = ValleyRenderer::new(&state, config.width, config.height)?;
+    state.release_render_geometry();
 
+    let mut workspace = ValleyWorkspace::for_valley(&state);
     let total_minutes = i64::from(config.days) * MINUTES_PER_DAY;
     let bytes = encode_mp4_with_ffmpeg(&video_cfg, output_path, |frame_idx, pixmap| {
         let target_min = (i64::from(frame_idx) * config.minutes_per_frame).min(total_minutes);
-        advance_valley(&mut state, Minute(target_min));
+        advance_valley_with_cache(&mut state, Minute(target_min), &mut workspace);
         renderer.render_frame(&state, frame_idx, video_cfg.frames, pixmap);
     })?;
 

@@ -4,19 +4,20 @@
 use crate::axes::{
     AxeExchangeEvent, StandState, begin_axe, cut_at, exchange_axes, log_cut, work_axe,
 };
-use crate::body::{energy_at, first_threshold_minute, water_at, water_thresholds_ref};
+use crate::body::{energy_at_map, first_threshold_minute_map, water_at_map, water_thresholds_ref};
 use crate::calendar::{is_daylight, minute_of_day};
 use crate::clock::{WakeEntry, WakeKind, WakePhase};
 use crate::engine::{
     AxeRequestEvent, CarriedEvent, DeathCause, DeathEvent, DeliveryEvent, DrinkEvent,
     ExchangeEvent, FireTendEvent, FishMemory, Forager, MeetEvent, Paid, Produced, TaskEndEvent,
-    TaskStartEvent, ValleyEvent, ValleyState, WalkEvent, measure_task,
+    TaskStartEvent, ValleyEvent, ValleyState, ValleyWorkspace, WalkEvent, measure_task,
+    release_route_if_unused,
 };
 use crate::fire::feed_fire;
 use crate::food::{FoodKind, add_lots, carried_kcal, count_eaten, eat_carried, spoil};
 use crate::forager::{
-    TaskChoice, at_hearth, decide_task_with_cache, next_hungry, nut_room_kcal, route_for,
-    walk_speed,
+    TaskChoice, at_hearth, decide_task_with_workspace, next_hungry, nut_room_kcal,
+    route_for_scratch, walk_speed,
 };
 use crate::geometry::distance_sq;
 use crate::huts::{lay_log, leave_hut_if_moved};
@@ -28,16 +29,17 @@ use crate::lifecycle::{age_of, birth_due, deliver};
 use crate::nature::person_config;
 use crate::nursing::{feed_children, milk_only, wants_feed};
 use crate::perception::{
-    GroupFlag, ObservationContext, locate_people, observe_at, people_in_chunk, schedule_arrivals,
+    GroupFlag, ObservationContext, for_each_person_in_chunk, observe_at_scratch,
+    schedule_arrivals_scratch,
 };
-use crate::places::{PlaceStocks, take_from};
-use crate::routes::{chunk_of, estimate_minutes, nearest_frontier};
+use crate::places::take_from;
+use crate::routes::{chunk_of, estimate_minutes, nearest_frontier_scratch};
 use crate::skills::{InventTarget, invent_after, practice_budget};
 use crate::social::{GroupEvent, MeetHooks, dissolve_if_alone, meet};
 use crate::stores::{
     DependentChild, family_day_kcal, put_into_store, store_kcal, store_target, take_from_store,
 };
-use crate::tasks::{ActionReason, StartTaskParams, TaskKind, position_at, start_task};
+use crate::tasks::{ActionReason, StartTaskParams, TaskKind, position_at_map, start_task};
 use crate::ties::{TieContext, TieEvent, ask, count_together, pair_at};
 use crate::trade::{next_short_of_wood, swap};
 use crate::units::{Kcal, Kg, MINUTES_PER_DAY, Minute, Ml, PointCm};
@@ -65,8 +67,8 @@ fn body_wake(state: &mut ValleyState, id: usize, minute: Minute) -> Charge {
     let Some(task) = state.foragers[id].task.as_ref() else {
         return Charge::default();
     };
-    let energy = energy_at(task, minute, Some(&state.body_routes));
-    let water = water_at(task, minute, Some(&state.body_routes));
+    let energy = energy_at_map(task, minute, Some(&state.body_routes));
+    let water = water_at_map(task, minute, Some(&state.body_routes));
     let clamped_energy = energy.kcal.0.max(0);
     let person = &mut state.foragers[id];
     let spent = i64::from(person.energy_kcal.0) - i64::from(clamped_energy);
@@ -97,7 +99,7 @@ fn habitual_target(state: &ValleyState, person: &Forager, choice: &TaskChoice) -
     let Some(place_id) = choice.place_id else {
         return false;
     };
-    if let Some(bank) = person.memory.known_banks.get(place_id)
+    if let Some(bank) = person.memory.known_banks.get_in(&state.nav, place_id)
         && bank.point == target
     {
         return true;
@@ -111,11 +113,12 @@ fn schedule_task(
     state: &mut ValleyState,
     id: usize,
     minute: Minute,
-    kcache: &mut crate::routes::KnowledgeCache,
+    workspace: &mut ValleyWorkspace,
 ) -> Vec<ValleyEvent> {
+    let record = state.record_events;
     let mut choice = {
         let view = state.local_view_of(id, minute);
-        decide_task_with_cache(&view, kcache)
+        decide_task_with_workspace(&view, &mut workspace.persons[id], &mut workspace.nav)
     };
     if choice.promote_spare_axe
         && state.foragers[id].axe.is_none()
@@ -139,32 +142,35 @@ fn schedule_task(
     {
         let habitual = habitual_target(state, &state.foragers[id], &choice);
         let mut walk = choice.walk.take().or_else(|| {
-            route_for(
+            route_for_scratch(
                 &state.config,
                 &state.nav,
                 &state.foragers[id],
                 minute,
                 target,
                 habitual,
-                Some(kcache),
+                &mut workspace.persons[id],
+                &mut workspace.nav,
             )
         });
         if walk.is_none()
-            && let Some(frontier) = nearest_frontier(
+            && let Some(frontier) = nearest_frontier_scratch(
                 &state.nav,
                 &state.foragers[id].memory.knowledge,
                 state.foragers[id].position,
-                kcache,
+                &mut workspace.persons[id],
+                &mut workspace.nav,
             )
         {
-            walk = route_for(
+            walk = route_for_scratch(
                 &state.config,
                 &state.nav,
                 &state.foragers[id],
                 minute,
                 frontier,
                 false,
-                Some(kcache),
+                &mut workspace.persons[id],
+                &mut workspace.nav,
             );
             choice.target = Some(frontier);
             choice.place_id = None;
@@ -177,11 +183,12 @@ fn schedule_task(
             if choice.reason == ActionReason::OutForAWalk {
                 state.foragers[id].leisure_minute = minute.0;
             }
-            let rid = state.routes.len();
+            let rid = state.next_route_id;
+            state.next_route_id += 1;
             end = minute.0 + w.route.minutes.0;
-            state.body_routes.push(w.route.to_body_route());
-            state.route_paths.push(w.route.to_route_path());
-            state.routes.push(w.route.clone());
+            state.body_routes.insert(rid, w.route.to_body_route());
+            state.route_paths.insert(rid, w.route.to_route_path());
+            state.routes.insert(rid, w.route.clone());
             route_id = Some(rid);
             found = Some(w);
         } else {
@@ -413,7 +420,7 @@ fn schedule_task(
         id as u32,
         WakeKind::End,
     ));
-    if let Some(threshold) = first_threshold_minute(&pcfg, &task, Some(&state.body_routes))
+    if let Some(threshold) = first_threshold_minute_map(&pcfg, &task, Some(&state.body_routes))
         && threshold.minute < task.end_minute
     {
         state.queue.schedule(WakeEntry::new(
@@ -425,41 +432,46 @@ fn schedule_task(
     }
 
     let pos = state.foragers[id].position;
-    let task_snapshot = task.clone();
+    let task_snapshot = record.then(|| task.clone());
     state.foragers[id].task = Some(task);
 
     let mut events = before_events;
-    events.push(ValleyEvent::TaskStart(TaskStartEvent {
-        minute,
-        forager_id: id,
-        task: task_snapshot,
-        position: pos,
-        ate_kcal: None,
-        spoiled_kcal: None,
-    }));
+    if let Some(snap) = task_snapshot {
+        events.push(ValleyEvent::TaskStart(TaskStartEvent {
+            minute,
+            forager_id: id,
+            task: snap,
+            position: pos,
+            ate_kcal: None,
+            spoiled_kcal: None,
+        }));
+    }
 
     if choice.kind == TaskKind::Walk
         && let (Some(rid), Some(w)) = (route_id, found)
     {
-        events.push(ValleyEvent::Walk(WalkEvent {
-            minute,
-            forager_id: id,
-            route_id: rid,
-            plan: w.plan,
-            rechecked: w.rechecked,
-            way_id: w.way_id,
-        }));
+        if record {
+            events.push(ValleyEvent::Walk(WalkEvent {
+                minute,
+                forager_id: id,
+                route_id: rid,
+                plan: w.plan,
+                rechecked: w.rechecked,
+                way_id: w.way_id,
+            }));
+        }
         let mut queue = std::mem::take(&mut state.queue);
         let presences = state.presences();
-        schedule_arrivals(
+        schedule_arrivals_scratch(
             &mut queue,
             &state.nav,
             &state.people_index,
             &presences,
             id,
             Some(rid),
-            &state.routes[rid],
+            &state.routes[&rid],
             minute,
+            &mut workspace.nav,
         );
         state.queue = queue;
     }
@@ -470,14 +482,11 @@ fn schedule_task(
 fn credit_task(
     state: &mut ValleyState,
     id: usize,
+    task: &crate::tasks::TaskRecord,
     minute: Minute,
     events: &mut Vec<ValleyEvent>,
 ) -> Produced {
     measure_task(state, id, minute);
-    let task = state.foragers[id]
-        .task
-        .clone()
-        .expect("credit_task requires active task");
     let elapsed = minute.0 - task.start_minute.0;
     let mut produced = Produced::default();
 
@@ -498,7 +507,7 @@ fn credit_task(
             let body_id = state.foragers[id]
                 .memory
                 .known_banks
-                .get(pid)
+                .get_in(&state.nav, pid)
                 .expect("known bank must exist")
                 .body_id;
             let fish = state
@@ -697,7 +706,7 @@ fn credit_task(
 
 fn exchange(state: &mut ValleyState, id: usize, minute: Minute, events: &mut Vec<ValleyEvent>) {
     let group_id = state.foragers[id].group_id;
-    let at = position_at(
+    let at = position_at_map(
         &state.route_paths,
         state.foragers[id].position,
         state.foragers[id].task.as_ref(),
@@ -706,41 +715,47 @@ fn exchange(state: &mut ValleyState, id: usize, minute: Minute, events: &mut Vec
     let talk_sq = (i64::from(state.config.talk_radius_cm.0)
         * i64::from(state.config.talk_radius_cm.0)) as u64;
 
-    let mut participating = Vec::with_capacity(state.foragers.len());
-    let mut traders = Vec::with_capacity(state.foragers.len());
-    let mut axe_actors = Vec::with_capacity(state.foragers.len());
-
+    // Only materialize traders and axe actors for `id` and living same-group people within talking range.
+    let mut participants: Vec<(usize, PointCm)> = Vec::new();
+    let mut has_other = false;
     for other in &state.foragers {
-        let other_parents = state.parent_huts(other.id);
         if other.group_id != group_id {
-            participating.push(false);
-            let mut t = other.trader_state();
-            t.group_id = other.group_id;
-            traders.push(t);
-            axe_actors.push(other.axe_actor_lite(other_parents));
             continue;
         }
-        let point = position_at(
+        if other.id == id {
+            participants.push((other.id, at));
+            continue;
+        }
+        if !other.alive {
+            continue;
+        }
+        let point = position_at_map(
             &state.route_paths,
             other.position,
             other.task.as_ref(),
             minute,
         );
-        if other.id != id && (!other.alive || distance_sq(point, at) > talk_sq) {
-            participating.push(false);
-            let mut t = other.trader_state();
-            t.alive = false;
-            t.group_id = None;
-            traders.push(t);
-            let mut a = other.axe_actor_lite(other_parents);
-            a.alive = false;
-            a.group_id = None;
-            axe_actors.push(a);
-            continue;
+        if distance_sq(point, at) <= talk_sq {
+            has_other = true;
+            participants.push((other.id, point));
         }
+    }
+    if !has_other {
+        return;
+    }
+
+    let mut local_idx = 0usize;
+    let mut traders = Vec::with_capacity(participants.len());
+    let mut axe_actors = Vec::with_capacity(participants.len());
+    for (idx, &(oid, point)) in participants.iter().enumerate() {
+        if oid == id {
+            local_idx = idx;
+        }
+        let other = &state.foragers[oid];
+        let other_parents = state.parent_huts(oid);
         let energy = match &other.task {
             Some(task) => Kcal(
-                energy_at(task, minute, Some(&state.body_routes))
+                energy_at_map(task, minute, Some(&state.body_routes))
                     .kcal
                     .0
                     .max(0),
@@ -748,13 +763,12 @@ fn exchange(state: &mut ValleyState, id: usize, minute: Minute, events: &mut Vec
             None => other.energy_kcal,
         };
         let water = match &other.task {
-            Some(task) => water_at(task, minute, Some(&state.body_routes)).ml,
+            Some(task) => water_at_map(task, minute, Some(&state.body_routes)).ml,
             None => other.water_deficit_ml,
         };
         let pcfg = person_config(&state.config, &other.nature);
         let alive_now =
             other.alive && energy > Kcal::ZERO && water < water_thresholds_ref(&pcfg).fatal;
-        participating.push(true);
         let mut t = other.trader_state();
         t.position = point;
         t.energy_kcal = energy;
@@ -767,13 +781,17 @@ fn exchange(state: &mut ValleyState, id: usize, minute: Minute, events: &mut Vec
         axe_actors.push(a);
     }
 
-    let exchanged = swap(&state.config, id, &mut traders, minute);
-    for q in exchanged.quotes {
-        events.push(ValleyEvent::Quote(q));
+    let exchanged = swap(&state.config, local_idx, &mut traders, minute);
+    if state.record_events {
+        for q in exchanged.quotes {
+            events.push(ValleyEvent::Quote(q));
+        }
     }
     let mut to_address = Vec::new();
     for tr in exchanged.swaps {
-        events.push(ValleyEvent::Exchange(ExchangeEvent(tr)));
+        if state.record_events {
+            events.push(ValleyEvent::Exchange(ExchangeEvent(tr)));
+        }
         state.totals.swapped_wood += i64::from(tr.wood.0);
         state.totals.swapped_kcal += tr.kcal;
         state.today.swaps += 1;
@@ -788,11 +806,9 @@ fn exchange(state: &mut ValleyState, id: usize, minute: Minute, events: &mut Vec
     }
 
     // Keep axe actors aligned with carried food/wood updated by swaps.
-    for (idx, &active) in participating.iter().enumerate() {
-        if active {
-            axe_actors[idx].carried = traders[idx].carried.clone();
-            axe_actors[idx].wood = traders[idx].wood;
-        }
+    for idx in 0..participants.len() {
+        axe_actors[idx].carried = traders[idx].carried.clone();
+        axe_actors[idx].wood = traders[idx].wood;
     }
 
     let mut world_totals = state.axe_world_totals();
@@ -801,23 +817,27 @@ fn exchange(state: &mut ValleyState, id: usize, minute: Minute, events: &mut Vec
         &state.huts,
         &mut world_totals,
         &mut axe_actors,
-        id,
+        local_idx,
         minute,
     );
     state.apply_axe_world_totals(world_totals);
     for ev in axe_events {
         match ev {
             AxeExchangeEvent::Promise(p) => {
-                events.push(ValleyEvent::Promise(p));
-                events.push(ValleyEvent::AxeRequest(AxeRequestEvent {
-                    minute,
-                    forager_id: p.asker_id,
-                    other_id: p.promiser_id,
-                }));
+                if state.record_events {
+                    events.push(ValleyEvent::Promise(p));
+                    events.push(ValleyEvent::AxeRequest(AxeRequestEvent {
+                        minute,
+                        forager_id: p.asker_id,
+                        other_id: p.promiser_id,
+                    }));
+                }
                 to_address.push(p.promiser_id);
             }
             AxeExchangeEvent::Sale(s) => {
-                events.push(ValleyEvent::Sale(s));
+                if state.record_events {
+                    events.push(ValleyEvent::Sale(s));
+                }
                 state.today.axes_sold += 1;
                 state.today.axes_sold_by_id[s.seller_id] += 1;
                 state.today.axes_bought_by_id[s.buyer_id] += 1;
@@ -828,16 +848,15 @@ fn exchange(state: &mut ValleyState, id: usize, minute: Minute, events: &mut Vec
                 });
             }
             AxeExchangeEvent::Idea(ie) => {
-                events.push(ValleyEvent::Idea(ie));
+                if state.record_events {
+                    events.push(ValleyEvent::Idea(ie));
+                }
             }
         }
     }
 
-    for (idx, &active) in participating.iter().enumerate() {
-        if !active {
-            continue;
-        }
-        let owner = &mut state.foragers[idx];
+    for (idx, &(oid, _)) in participants.iter().enumerate() {
+        let owner = &mut state.foragers[oid];
         owner.swap_totals = traders[idx].swap_totals;
         owner.heard_terms = traders[idx].heard_terms;
         // Take carried/wood from axe_actors (which includes both swap and axe-sale updates).
@@ -866,71 +885,79 @@ pub fn person_wake(
     kind: WakeKind,
     fate: Option<u32>,
 ) -> Vec<ValleyEvent> {
-    let mut kcache = crate::routes::KnowledgeCache::default();
-    person_wake_cached(state, id, minute, kind, fate, &mut kcache)
+    let mut workspace = ValleyWorkspace::for_valley(state);
+    person_wake_with_workspace(state, id, minute, kind, fate, &mut workspace)
 }
 
-pub(crate) fn person_wake_cached(
+pub(crate) fn person_wake_with_workspace(
     state: &mut ValleyState,
     id: usize,
     minute: Minute,
     _kind: WakeKind,
     fate: Option<u32>,
-    kcache: &mut crate::routes::KnowledgeCache,
+    workspace: &mut ValleyWorkspace,
 ) -> Vec<ValleyEvent> {
     if !state.foragers[id].alive {
         return Vec::new();
     }
+    let record = state.record_events;
     state.queue.cancel_person(id as u32, None);
     let mut events = Vec::new();
-    let ended_task = state.foragers[id].task.clone();
+    let ended_task = state.foragers[id].task.take();
     let mut ended_index: Option<usize> = None;
+    let mut finished_route_id: Option<usize> = None;
 
-    if let Some(task) = &ended_task {
+    if let Some(task) = ended_task.as_ref() {
+        // Put task back briefly so `body_wake`, `measure_task`, and `credit_task` see exact state.
+        state.foragers[id].task = Some(task.clone());
         let charge = body_wake(state, id, minute);
         if task.kind == TaskKind::Drink && charge.drink > 0 {
             let pid = task.place_id.expect("drink requires bank id");
-            let bank = *state.foragers[id]
+            let bank = state.foragers[id]
                 .memory
                 .known_banks
-                .get(pid)
+                .get_in(&state.nav, pid)
                 .expect("known bank must exist");
             *state.water_withdrawals.entry(bank.body_id).or_insert(0) += charge.drink;
-            events.push(ValleyEvent::Drink(DrinkEvent {
-                minute,
-                forager_id: id,
-                bank_id: bank.id,
-                body_id: bank.body_id,
-                seconds: (minute.0 - task.start_minute.0) * 60,
-                volume_ml: Ml(charge.drink as i32),
-                deficit_before_ml: task.start_water_ml,
-                deficit_after_ml: state.foragers[id].water_deficit_ml,
-                loss_ml: Ml(charge.loss as i32),
-            }));
+            if record {
+                events.push(ValleyEvent::Drink(DrinkEvent {
+                    minute,
+                    forager_id: id,
+                    bank_id: bank.id,
+                    body_id: bank.body_id,
+                    seconds: (minute.0 - task.start_minute.0) * 60,
+                    volume_ml: Ml(charge.drink as i32),
+                    deficit_before_ml: task.start_water_ml,
+                    deficit_after_ml: state.foragers[id].water_deficit_ml,
+                    loss_ml: Ml(charge.loss as i32),
+                }));
+            }
         }
-        let produced = credit_task(state, id, minute, &mut events);
-        let point = position_at(
+        let produced = credit_task(state, id, task, minute, &mut events);
+        let point = position_at_map(
             &state.route_paths,
             state.foragers[id].position,
             Some(task),
             minute,
         );
         state.foragers[id].position = point;
-        ended_index = Some(events.len());
-        events.push(ValleyEvent::TaskEnd(TaskEndEvent {
-            minute,
-            forager_id: id,
-            task: task.clone(),
-            position: point,
-            produced,
-            paid: Paid {
-                kcal: charge.spent,
-                water_loss_ml: charge.loss,
-                drank_ml: charge.drink,
-            },
-            ate_kcal: None,
-            spoiled_kcal: None,
-        }));
+        if record {
+            ended_index = Some(events.len());
+            events.push(ValleyEvent::TaskEnd(TaskEndEvent {
+                minute,
+                forager_id: id,
+                task: task.clone(),
+                position: point,
+                produced,
+                paid: Paid {
+                    kcal: charge.spent,
+                    water_loss_ml: charge.loss,
+                    drank_ml: charge.drink,
+                },
+                ate_kcal: None,
+                spoiled_kcal: None,
+            }));
+        }
         if task.kind == TaskKind::Walk {
             for &child_id in &task.carried_ids {
                 address(state, child_id, minute);
@@ -939,9 +966,15 @@ pub(crate) fn person_wake_cached(
         if task.kind == TaskKind::Carried {
             state.today.carried_minutes += minute.0 - task.start_minute.0;
         }
+        if matches!(task.kind, TaskKind::Walk | TaskKind::Carried) {
+            finished_route_id = task.route_id;
+        }
     }
 
     state.foragers[id].task = None;
+    if let Some(rid) = finished_route_id {
+        release_route_if_unused(state, rid);
+    }
     state.foragers[id].last_wake_minute = minute;
     state.totals.wake_ups += 1;
     state.today.wake_ups_by_id[id] += 1;
@@ -1030,15 +1063,7 @@ pub(crate) fn person_wake_cached(
                 }
             }
         }
-        {
-            let mut idx = std::mem::replace(
-                &mut state.people_index,
-                crate::perception::PeopleIndex::new(state.nav.chunk_cells, 0),
-            );
-            let presences = state.presences();
-            locate_people(&mut idx, &state.nav, &presences, &state.route_paths, minute);
-            state.people_index = idx;
-        }
+        state.locate_people_in_place(minute);
         return events;
     }
 
@@ -1122,22 +1147,8 @@ pub(crate) fn person_wake_cached(
         set_flags(&mut state.foragers[id], &state.config);
     }
 
-    {
-        let mut idx = std::mem::replace(
-            &mut state.people_index,
-            crate::perception::PeopleIndex::new(state.nav.chunk_cells, 0),
-        );
-        let presences = state.presences();
-        locate_people(&mut idx, &state.nav, &presences, &state.route_paths, minute);
-        state.people_index = idx;
-    }
+    state.locate_people_in_place(minute);
     let observation = {
-        let stocks = PlaceStocks {
-            food_stock: state.food_stock.clone(),
-            wood_stock: state.wood_stock.clone(),
-            log_stock: state.log_stock.clone(),
-            log_regrowth: state.log_regrowth.clone(),
-        };
         let group_flags: Vec<GroupFlag> = state
             .groups
             .iter()
@@ -1158,34 +1169,55 @@ pub(crate) fn person_wake_cached(
             nav: &state.nav,
             places: &state.layout.places,
             place_index: &state.layout.place_index,
-            stocks: &stocks,
+            food_stock: &state.food_stock,
+            wood_stock: &state.wood_stock,
+            log_stock: &state.log_stock,
             stone_stock: &state.stone_stock,
             people_index: &state.people_index,
             people: &presences,
-            routes: &state.route_paths,
+            routes: &[],
+            routes_map: Some(&state.route_paths),
             groups: &group_flags,
         };
-        let ev = observe_at(&ctx, &mut memory, pos, minute, Some(kcache));
+        let ev = observe_at_scratch(
+            &ctx,
+            &mut memory,
+            pos,
+            minute,
+            &mut workspace.persons[id],
+            &mut workspace.nav,
+            record,
+        );
         state.foragers[id].memory = memory;
         ev
     };
-    let seen_people = observation.people.clone();
-    events.push(ValleyEvent::Observation(observation));
+    let seen_people = if record {
+        let p = observation.people.clone();
+        events.push(ValleyEvent::Observation(observation));
+        p
+    } else {
+        observation.people
+    };
 
     // Social meeting / founding / joining (only ungrouped people can found or join).
     let meeting = if state.foragers[id].group_id.is_none() {
         let mut members = state.social_members();
         let lives_fn = |pid: usize| lives_with_parent(&state.foragers, &state.foragers[pid]);
         let children_fn = |pid: usize| children_at_home(&state.foragers, &state.foragers[pid]);
+        let ws_cell = core::cell::RefCell::new(&mut *workspace);
         let route_fn = |pid: usize, target: PointCm| {
-            route_for(
+            let mut ws = ws_cell.borrow_mut();
+            ws.ensure_people(pid + 1);
+            let ValleyWorkspace { nav, persons } = &mut **ws;
+            route_for_scratch(
                 &state.config,
                 &state.nav,
                 &state.foragers[pid],
                 minute,
                 target,
                 false,
-                None,
+                &mut persons[pid],
+                nav,
             )
             .is_some()
         };
@@ -1253,7 +1285,7 @@ pub(crate) fn person_wake_cached(
             forager_id: id,
             other_id,
         }));
-        let point = position_at(
+        let point = position_at_map(
             &state.route_paths,
             state.foragers[other_id].position,
             state.foragers[other_id].task.as_ref(),
@@ -1265,34 +1297,108 @@ pub(crate) fn person_wake_cached(
         }
     }
 
-    // Ties: time together, pairing.
-    {
-        let mut tie_people = state.tie_people();
-        let together = count_together(
-            &state.config,
-            &mut tie_people,
-            id,
-            ended_task.as_ref(),
-            &seen_people,
-            minute,
-        );
-        for ev in together {
-            events.push(ValleyEvent::Together(ev));
+    // Ties: time together, pairing (skip completely when neither overlap nor pairing is possible).
+    let can_count = ended_task
+        .as_ref()
+        .is_some_and(|t| t.kind != TaskKind::Walk);
+    let can_pair = {
+        let p = &state.foragers[id];
+        p.partner_id.is_none()
+            && crate::growth::age_milli(&state.config, p.birth_minute, minute)
+                >= state.config.pair_from_years * 1_000
+            && seen_people.iter().any(|&oid| {
+                let o = &state.foragers[oid];
+                o.alive
+                    && o.partner_id.is_none()
+                    && o.nature.sex != p.nature.sex
+                    && crate::growth::age_milli(&state.config, o.birth_minute, minute)
+                        >= state.config.pair_from_years * 1_000
+                    && {
+                        let extra = if can_count {
+                            ended_task
+                                .as_ref()
+                                .map_or(0, |t| (minute.0 - t.start_minute.0).max(0))
+                        } else {
+                            0
+                        };
+                        p.ties.get(&oid).map_or(0, |t| t.familiarity) + extra
+                            >= state.config.pair_familiarity_minutes.0
+                    }
+            })
+    };
+    if !seen_people.is_empty() && (can_count || can_pair) {
+        let mut ids = Vec::with_capacity(1 + seen_people.len());
+        ids.push(id);
+        if can_pair {
+            ids.extend_from_slice(&seen_people);
+            for &tid in state.foragers[id].ties.keys() {
+                ids.push(tid);
+            }
+            for &pid in &seen_people {
+                if state.foragers[pid].partner_id.is_none() {
+                    for &tid in state.foragers[pid].ties.keys() {
+                        ids.push(tid);
+                    }
+                }
+            }
+        } else {
+            for &pid in &seen_people {
+                let o = &state.foragers[pid];
+                if o.alive && o.task.as_ref().is_some_and(|t| t.kind != TaskKind::Walk) {
+                    ids.push(pid);
+                }
+            }
+            if ids.len() == 1 {
+                // No standing living neighbours to overlap with and pairing is ineligible.
+                ids.clear();
+            }
         }
-        let mut tie_day = state.tie_day_totals();
-        let paired = pair_at(
-            &state.config,
-            &mut tie_day,
-            &mut tie_people,
-            id,
-            &seen_people,
-            minute,
-            |a, b| are_kin_foragers(&state.foragers, &state.foragers[a], &state.foragers[b]),
-        );
-        state.apply_tie_day_totals(tie_day);
-        state.apply_tie_people(tie_people);
-        for ev in paired {
-            events.push(ValleyEvent::Paired(ev));
+        if !ids.is_empty() {
+            ids.sort_unstable();
+            ids.dedup();
+            let local_id = ids.binary_search(&id).expect("id present");
+            let mut tie_people: Vec<crate::ties::TiePerson> = ids
+                .iter()
+                .map(|&pid| state.foragers[pid].tie_person())
+                .collect();
+            if can_count {
+                let together = count_together(
+                    &state.config,
+                    &mut tie_people,
+                    local_id,
+                    ended_task.as_ref(),
+                    &seen_people,
+                    minute,
+                );
+                if record {
+                    for ev in together {
+                        events.push(ValleyEvent::Together(ev));
+                    }
+                }
+            }
+            if can_pair {
+                let mut tie_day = state.tie_day_totals();
+                let paired = pair_at(
+                    &state.config,
+                    &mut tie_day,
+                    &mut tie_people,
+                    local_id,
+                    &seen_people,
+                    minute,
+                    |a, b| {
+                        are_kin_foragers(&state.foragers, &state.foragers[a], &state.foragers[b])
+                    },
+                );
+                state.apply_tie_day_totals(tie_day);
+                if record {
+                    for ev in paired {
+                        events.push(ValleyEvent::Paired(ev));
+                    }
+                }
+            }
+            for (pid, tp) in ids.into_iter().zip(tie_people) {
+                state.foragers[pid].apply_tie_person(tp);
+            }
         }
     }
 
@@ -1305,31 +1411,47 @@ pub(crate) fn person_wake_cached(
         exchange(state, id, minute, &mut events);
     }
 
-    let asked_ate = {
+    let asked_ate = if seen_people.is_empty() {
+        0
+    } else {
         let lwp = lives_with_parent(&state.foragers, &state.foragers[id]);
-        let mut tie_people = state.tie_people();
+        let mut ids = Vec::with_capacity(1 + seen_people.len());
+        ids.push(id);
+        ids.extend_from_slice(&seen_people);
+        ids.sort_unstable();
+        ids.dedup();
+        let local_id = ids.binary_search(&id).expect("id present");
+        let mut tie_people: Vec<crate::ties::TiePerson> = ids
+            .iter()
+            .map(|&pid| state.foragers[pid].tie_person())
+            .collect();
         let mut tie_day = state.tie_day_totals();
         let mut ctx = TieContext {
             config: &state.config,
             day_totals: &mut tie_day,
-            routes: Some(&state.body_routes),
+            routes: None,
+            routes_map: Some(&state.body_routes),
         };
         let asked = ask(
             &mut ctx,
             &mut tie_people,
-            id,
+            local_id,
             &seen_people,
             minute,
             lwp,
             |a, b| closeness(&state.foragers, &state.foragers[a], &state.foragers[b]),
         );
         state.apply_tie_day_totals(tie_day);
-        state.apply_tie_people(tie_people);
-        for ev in asked.events {
-            match ev {
-                TieEvent::Together(t) => events.push(ValleyEvent::Together(t)),
-                TieEvent::Gift(g) => events.push(ValleyEvent::Gift(g)),
-                TieEvent::Refusal(r) => events.push(ValleyEvent::Refusal(r)),
+        for (pid, tp) in ids.into_iter().zip(tie_people) {
+            state.foragers[pid].apply_tie_person(tp);
+        }
+        if record {
+            for ev in asked.events {
+                match ev {
+                    TieEvent::Together(t) => events.push(ValleyEvent::Together(t)),
+                    TieEvent::Gift(g) => events.push(ValleyEvent::Gift(g)),
+                    TieEvent::Refusal(r) => events.push(ValleyEvent::Refusal(r)),
+                }
             }
         }
         asked.ate_kcal
@@ -1394,7 +1516,7 @@ pub(crate) fn person_wake_cached(
 
     let started = match carrying(state, id, minute) {
         Some(carrier_id) => carried(state, id, carrier_id, minute),
-        None => carry_and_schedule(state, id, minute, kcache),
+        None => carry_and_schedule(state, id, minute, workspace),
     };
     let mut started = started;
     if ended_index.is_none()
@@ -1430,27 +1552,15 @@ pub fn arrival(state: &mut ValleyState, entry: WakeEntry) -> bool {
     let id = entry.id as usize;
     let chunk = entry.chunk.expect("arrival has chunk") as usize;
     if id == walker_id {
-        let mut idx = std::mem::replace(
-            &mut state.people_index,
-            crate::perception::PeopleIndex::new(state.nav.chunk_cells, 0),
-        );
-        let presences = state.presences();
-        locate_people(
-            &mut idx,
-            &state.nav,
-            &presences,
-            &state.route_paths,
-            entry.minute,
-        );
-        state.people_index = idx;
-        let in_chunk = people_in_chunk(&state.people_index, chunk);
-        for other_id in in_chunk {
+        state.locate_people_in_place(entry.minute);
+        let mut to_schedule = Vec::new();
+        for_each_person_in_chunk(&state.people_index, chunk, |other_id| {
             if other_id == id {
-                continue;
+                return;
             }
             let other = &state.foragers[other_id];
             if !other.alive {
-                continue;
+                return;
             }
             if other
                 .task
@@ -1458,19 +1568,22 @@ pub fn arrival(state: &mut ValleyState, entry: WakeEntry) -> bool {
                 .is_some_and(|t| t.kind == TaskKind::Sleep)
             {
                 let pcfg = person_config(&state.config, &other.nature);
-                let ml = water_at(
+                let ml = water_at_map(
                     other.task.as_ref().unwrap(),
                     entry.minute,
                     Some(&state.body_routes),
                 )
                 .ml;
                 if ml < water_thresholds_ref(&pcfg).urgent {
-                    continue;
+                    return;
                 }
             }
             if other.arrival_from[walker_id] == entry.minute.0 {
-                continue;
+                return;
             }
+            to_schedule.push(other_id);
+        });
+        for other_id in to_schedule {
             let mut next = entry;
             next.id = other_id as u32;
             state.queue.schedule(next);
@@ -1478,7 +1591,7 @@ pub fn arrival(state: &mut ValleyState, entry: WakeEntry) -> bool {
         return false;
     }
 
-    let pos = position_at(
+    let pos = position_at_map(
         &state.route_paths,
         state.foragers[id].position,
         state.foragers[id].task.as_ref(),
@@ -1496,7 +1609,7 @@ pub fn arrival(state: &mut ValleyState, entry: WakeEntry) -> bool {
         && task.kind == TaskKind::Sleep
     {
         let pcfg = person_config(&state.config, &person.nature);
-        let ml = water_at(task, entry.minute, Some(&state.body_routes)).ml;
+        let ml = water_at_map(task, entry.minute, Some(&state.body_routes)).ml;
         return ml >= water_thresholds_ref(&pcfg).urgent;
     }
     true
@@ -1559,7 +1672,7 @@ fn carried(
         id as u32,
         WakeKind::End,
     ));
-    if let Some(threshold) = first_threshold_minute(&pcfg, &task, Some(&state.body_routes))
+    if let Some(threshold) = first_threshold_minute_map(&pcfg, &task, Some(&state.body_routes))
         && threshold.minute < end_minute
     {
         state.queue.schedule(WakeEntry::new(
@@ -1595,7 +1708,7 @@ fn carry_and_schedule(
     state: &mut ValleyState,
     id: usize,
     minute: Minute,
-    kcache: &mut crate::routes::KnowledgeCache,
+    workspace: &mut ValleyWorkspace,
 ) -> Vec<ValleyEvent> {
     let children = carried_by(state, id, minute);
     let total_child_kg: i32 = children
@@ -1603,7 +1716,7 @@ fn carry_and_schedule(
         .map(|&cid| state.foragers[cid].nature.weight_kg.0)
         .sum();
     state.foragers[id].child_kg = Kg(total_child_kg);
-    let mut started = schedule_task(state, id, minute, kcache);
+    let mut started = schedule_task(state, id, minute, workspace);
     if !children.is_empty()
         && let Some(task) = state.foragers[id].task.as_mut()
         && task.kind == TaskKind::Walk
@@ -1640,7 +1753,7 @@ fn carried_by(state: &ValleyState, id: usize, minute: Minute) -> Vec<usize> {
         if !child.alive || child.id == id || can_walk(&state.config, child) {
             continue;
         }
-        let at = position_at(
+        let at = position_at_map(
             &state.route_paths,
             child.position,
             child.task.as_ref(),

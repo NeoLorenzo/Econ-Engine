@@ -229,13 +229,15 @@ pub fn harvest_of(config: &ValleyConfig, year: i64) -> Harvest {
 }
 
 /// Place IDs within `radius_cm` of `(x, y)` in ascending ID order.
-pub fn places_within(
+/// Visits every place within `radius_cm` of `(x, y)` in bucket order without allocating or sorting.
+pub fn for_each_place_within(
     places: &PlaceTable,
     index: &SpatialIndex,
     x: i32,
     y: i32,
     radius_cm: i32,
-) -> Vec<usize> {
+    mut f: impl FnMut(usize),
+) {
     let cell_cm = i64::from(index.cell_cm);
     let cells = index.cells as i64;
     let r = i64::from(radius_cm);
@@ -245,7 +247,6 @@ pub fn places_within(
     let col0 = 0.max((i64::from(x) - r).div_euclid(cell_cm));
     let col1 = (cells - 1).min((i64::from(x) + r).div_euclid(cell_cm));
 
-    let mut ids = Vec::new();
     for row in row0..=row1 {
         for col in col0..=col1 {
             let bucket = (row as usize) * index.cells + (col as usize);
@@ -253,11 +254,22 @@ pub fn places_within(
                 let dx = i64::from(places.x[id]) - i64::from(x);
                 let dy = i64::from(places.y[id]) - i64::from(y);
                 if dx * dx + dy * dy <= r_sq {
-                    ids.push(id);
+                    f(id);
                 }
             }
         }
     }
+}
+
+pub fn places_within(
+    places: &PlaceTable,
+    index: &SpatialIndex,
+    x: i32,
+    y: i32,
+    radius_cm: i32,
+) -> Vec<usize> {
+    let mut ids = Vec::new();
+    for_each_place_within(places, index, x, y, radius_cm, |id| ids.push(id));
     ids.sort_unstable();
     ids
 }

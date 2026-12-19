@@ -55,6 +55,17 @@ pub struct ChunkLinks {
     pub pairs: Vec<i32>,
 }
 
+impl ChunkLinks {
+    pub fn empty() -> Self {
+        Self {
+            start: Vec::new(),
+            chunk: Vec::new(),
+            pair_start: Vec::new(),
+            pairs: Vec::new(),
+        }
+    }
+}
+
 /// One triangle mesh of land and water, built once per terrain and immutable during a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroundMesh {
@@ -98,6 +109,43 @@ pub struct GroundMesh {
     /// Simplified shore constraint edges as vertex pairs.
     pub shore_edges: Vec<i32>,
     pub constraint_failures: usize,
+}
+
+impl GroundMesh {
+    pub fn empty() -> Self {
+        Self {
+            size_cm: Cm(0),
+            vertices: 0,
+            vx: Vec::new(),
+            vy: Vec::new(),
+            vh: Vec::new(),
+            vdepth: Vec::new(),
+            triangles: 0,
+            tv: Vec::new(),
+            tn: Vec::new(),
+            shore: Vec::new(),
+            area: Vec::new(),
+            body: Vec::new(),
+            ground: Vec::new(),
+            cx: Vec::new(),
+            cy: Vec::new(),
+            area2: Vec::new(),
+            chunk_cm: Cm(0),
+            chunk_cells: 0,
+            chunk: Vec::new(),
+            chunk_start: Vec::new(),
+            chunk_triangles: Vec::new(),
+            bucket_cm: Cm(0),
+            buckets: 0,
+            bucket_start: Vec::new(),
+            bucket_triangles: Vec::new(),
+            region: Vec::new(),
+            region_area2: BTreeMap::new(),
+            main_region: -1,
+            shore_edges: Vec::new(),
+            constraint_failures: 0,
+        }
+    }
 }
 
 #[inline]
