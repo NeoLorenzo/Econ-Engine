@@ -2,6 +2,7 @@
 //! ported from `archive/ts-browser-life19:src/valley/social.ts`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::config::ValleyConfig;
 use crate::geometry::{distance_sq, ring_offset};
@@ -79,7 +80,7 @@ pub struct SocialMember {
     pub known_flags: Vec<usize>,
     pub met_minute: Vec<i64>,
     pub met_position: BTreeMap<usize, PointCm>,
-    pub knowledge: Knowledge,
+    pub knowledge: Arc<Knowledge>,
 }
 
 /// Nearest living person within `radius` centimetres, breaking distance ties by lowest ID.
@@ -402,7 +403,7 @@ mod tests {
             known_flags: Vec::new(),
             met_minute: vec![-1; people],
             met_position: BTreeMap::new(),
-            knowledge,
+            knowledge: Arc::new(knowledge),
         }
     }
 

@@ -681,6 +681,42 @@ impl Forager {
         self.skills = ss.skills;
     }
 
+    /// Lightweight [`AxeActor`] for paths that never call `plan_hut` (skips cloning place vectors).
+    pub fn axe_actor_lite(&self, parent_huts: Vec<(Option<usize>, PointCm)>) -> AxeActor {
+        AxeActor {
+            id: self.id,
+            alive: self.alive,
+            position: self.position,
+            hearth: self.hearth,
+            group_id: self.group_id,
+            hut_id: self.hut_id,
+            parent_huts,
+            nature: self.nature,
+            experience: self.experience.clone(),
+            ideas: self.ideas,
+            known: self.known,
+            proficiency: self.skills.proficiency.clone(),
+            stone: self.stone,
+            wood: self.wood,
+            log: self.log,
+            chop_remainder: self.chop_remainder,
+            axe: self.axe,
+            spare_axe: self.spare_axe,
+            making: self.making,
+            promised: self.promised,
+            heard_ask: self.heard_ask,
+            energy_kcal: self.energy_kcal,
+            carried: self.carried.clone(),
+            known_places: Vec::new(),
+            place_stock: Vec::new(),
+            place_logs: Vec::new(),
+            seconds_today_make: self.seconds_today.make,
+            seconds_worked_make: self.seconds_worked.make,
+            craft_today: self.craft_today.clone(),
+            axe_totals: self.axe_totals,
+        }
+    }
+
     pub fn axe_actor(&self, parent_huts: Vec<(Option<usize>, PointCm)>) -> AxeActor {
         AxeActor {
             id: self.id,
@@ -800,7 +836,7 @@ impl Forager {
             known_flags: self.memory.known_flags.clone(),
             met_minute: self.memory.met_minute.clone(),
             met_position: self.memory.met_position.clone(),
-            knowledge: (*self.memory.knowledge).clone(),
+            knowledge: Arc::clone(&self.memory.knowledge),
         }
     }
 
@@ -848,6 +884,8 @@ pub struct ValleyState {
     pub totals: ValleyTotals,
     pub harvest: Harvest,
     pub event_days: Vec<Vec<ValleyEvent>>,
+    /// When false, skips retaining `last_interval` and `event_days` (daily summaries/totals remain exact).
+    pub record_events: bool,
     pub days: Vec<DaySummary>,
     pub today: DaySummary,
 }
@@ -1025,58 +1063,56 @@ impl ValleyState {
         );
         let speed = walk_speed(&self.config, person);
         let parent_huts = self.parent_huts(id);
-        let actor = person.axe_actor(parent_huts.clone());
-        let hut_plan = if person.group_id.is_some() && person.nature.work_per_mille.0 >= 1_000 {
-            let mut a = actor.clone();
-            if !self.hut_whole(id) {
-                plan_hut(
-                    &self.config,
-                    &self.layout.places,
-                    &self.huts,
-                    &a,
-                    minute,
-                    speed,
-                )
-            } else {
-                a.hut_id = person.hut_id;
-                if a.promised {
+        let (hut_plan, hut_plan_with_spare) =
+            if person.group_id.is_some() && person.nature.work_per_mille.0 >= 1_000 {
+                let actor = person.axe_actor(parent_huts.clone());
+                let hut_plan = if !self.hut_whole(id) {
                     plan_hut(
                         &self.config,
                         &self.layout.places,
                         &self.huts,
-                        &a,
+                        &actor,
                         minute,
                         speed,
                     )
                 } else {
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let hut_plan_with_spare = if person.group_id.is_some()
-            && person.nature.work_per_mille.0 >= 1_000
-            && person.axe.is_none()
-            && person.spare_axe.is_some()
-        {
-            let mut a = actor;
-            a.axe = a.spare_axe.take();
-            if !self.hut_whole(id) || a.promised {
-                plan_hut(
-                    &self.config,
-                    &self.layout.places,
-                    &self.huts,
-                    &a,
-                    minute,
-                    speed,
-                )
+                    let mut a = actor.clone();
+                    a.hut_id = person.hut_id;
+                    if a.promised {
+                        plan_hut(
+                            &self.config,
+                            &self.layout.places,
+                            &self.huts,
+                            &a,
+                            minute,
+                            speed,
+                        )
+                    } else {
+                        None
+                    }
+                };
+                let hut_plan_with_spare = if person.axe.is_none() && person.spare_axe.is_some() {
+                    let mut a = actor;
+                    a.axe = a.spare_axe.take();
+                    if !self.hut_whole(id) || a.promised {
+                        plan_hut(
+                            &self.config,
+                            &self.layout.places,
+                            &self.huts,
+                            &a,
+                            minute,
+                            speed,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    hut_plan
+                };
+                (hut_plan, hut_plan_with_spare)
             } else {
-                None
-            }
-        } else {
-            hut_plan
-        };
+                (None, None)
+            };
         // Only reveal parent hut shelter indirectly via `hut_whole`; avoid duplicating huts slice.
         let _ = parent_huts;
         let seen_company: Vec<(usize, PointCm)> = person
@@ -1629,6 +1665,7 @@ pub fn create_valley(config: ValleyConfig) -> Result<ValleyState, LayoutError> {
             minute: Minute::ZERO,
             harvest,
         })]],
+        record_events: true,
         days: Vec::new(),
         today,
     })
@@ -1641,6 +1678,9 @@ pub fn clone_valley(state: &ValleyState) -> ValleyState {
 }
 
 fn record(state: &mut ValleyState, events: Vec<ValleyEvent>) {
+    if !state.record_events {
+        return;
+    }
     state.last_interval.extend(events.iter().cloned());
     if let Some(day_log) = state.event_days.last_mut() {
         day_log.extend(events);
@@ -1795,9 +1835,11 @@ fn finish_day(state: &mut ValleyState, minute: Minute) {
         &state.groups,
         &state.huts,
     );
-    state.event_days.push(Vec::new());
-    if state.event_days.len() > EVENT_HISTORY_DAYS {
-        state.event_days.remove(0);
+    if state.record_events {
+        state.event_days.push(Vec::new());
+        if state.event_days.len() > EVENT_HISTORY_DAYS {
+            state.event_days.remove(0);
+        }
     }
 }
 
@@ -1915,4 +1957,288 @@ pub fn last_event_of(state: &ValleyState, id: usize) -> Option<&ValleyEvent> {
 pub fn within_talk_cm(config: &ValleyConfig, a: PointCm, b: PointCm) -> bool {
     let r = i64::from(config.talk_radius_cm.0);
     distance_sq(a, b) <= (r * r) as u64
+}
+
+/// Deterministic 64-bit FNV-1a digests over a run's daily summaries, cumulative totals, and end state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValleyDigest {
+    pub days: u64,
+    pub totals: u64,
+    pub combined: u64,
+}
+
+struct Fnv1a64(u64);
+
+impl Fnv1a64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    #[inline]
+    const fn new() -> Self {
+        Self(Self::OFFSET)
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    #[inline]
+    fn write_i32(&mut self, v: i32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_i64(&mut self, v: i64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_bool(&mut self, v: bool) {
+        self.write_bytes(&[u8::from(v)]);
+    }
+
+    #[inline]
+    fn write_opt_i64(&mut self, v: Option<i64>) {
+        match v {
+            Some(x) => {
+                self.write_bool(true);
+                self.write_i64(x);
+            }
+            None => self.write_bool(false),
+        }
+    }
+
+    #[inline]
+    fn write_slice_i32(&mut self, slice: &[i32]) {
+        self.write_u64(slice.len() as u64);
+        for &v in slice {
+            self.write_i32(v);
+        }
+    }
+
+    #[inline]
+    fn write_slice_u32(&mut self, slice: &[u32]) {
+        self.write_u64(slice.len() as u64);
+        for &v in slice {
+            self.write_u32(v);
+        }
+    }
+
+    #[inline]
+    fn write_slice_i64(&mut self, slice: &[i64]) {
+        self.write_u64(slice.len() as u64);
+        for &v in slice {
+            self.write_i64(v);
+        }
+    }
+
+    #[inline]
+    const fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+fn hash_day_summary(h: &mut Fnv1a64, d: &DaySummary) {
+    h.write_i64(d.day);
+    h.write_i64(d.births);
+    h.write_i64(d.pairings);
+    h.write_i64(d.conceptions);
+    h.write_i64(d.illness_deaths);
+    h.write_i64(d.nursed_kcal);
+    h.write_i64(d.pregnancy_kcal);
+    h.write_i64(d.carried_minutes);
+    h.write_slice_i64(&d.living_by_age);
+    h.write_i64(d.pregnant);
+    h.write_i64(d.paired);
+    h.write_slice_i64(&d.wake_ups_by_id);
+    h.write_slice_i64(&d.drinking_ml_by_id);
+    h.write_slice_i64(&d.water_loss_ml_by_id);
+    h.write_slice_i64(&d.max_deficit_ml_by_id);
+    h.write_slice_i64(&d.end_deficit_ml_by_id);
+    h.write_slice_i64(&d.thirsty_seconds_by_id);
+    h.write_slice_i64(&d.seeking_water_seconds_by_id);
+    h.write_slice_i64(&d.drinking_seconds_by_id);
+    h.write_i64(d.dehydration_deaths);
+    h.write_i64(d.starvation_deaths);
+    h.write_u64(d.fish_catch_by_body.len() as u64);
+    for (&body, &kcal) in &d.fish_catch_by_body {
+        h.write_i32(body);
+        h.write_i64(kcal);
+    }
+    h.write_i64(d.seconds.sleep);
+    h.write_i64(d.seconds.rest);
+    h.write_i64(d.seconds.walk);
+    h.write_i64(d.seconds.forage);
+    h.write_i64(d.seconds.gather);
+    h.write_i64(d.seconds.cut);
+    h.write_i64(d.seconds.make);
+    h.write_i64(d.gathered_kcal);
+    h.write_i64(d.spent_kcal);
+    h.write_i64(d.alive);
+    h.write_i64(d.deaths);
+    h.write_i64(d.bush_stock_kcal);
+    h.write_i64(d.hazel_stock_kcal);
+    h.write_i64(d.fish_kcal);
+    h.write_i64(d.gathered_berries_kcal);
+    h.write_i64(d.gathered_nuts_kcal);
+    h.write_i64(d.gathered_fish_kcal);
+    h.write_i64(d.wood_stock);
+    h.write_slice_i64(&d.end_energy_kcal);
+    h.write_i64(d.spoiled_kcal);
+    h.write_i64(d.carried_kcal);
+    h.write_i64(d.gathered_wood);
+    h.write_i64(d.burned_wood);
+    h.write_i64(d.sleep_minutes);
+    h.write_i64(d.cold_sleep_minutes);
+    h.write_i64(d.swaps);
+    h.write_i64(d.quotes);
+    h.write_i64(d.swapped_wood);
+    h.write_i64(d.swapped_kcal);
+    h.write_slice_i32(&d.forage_rates);
+    h.write_slice_i32(&d.wood_rates);
+    h.write_slice_i64(&d.forage_seconds_by_id);
+    h.write_slice_i64(&d.gather_seconds_by_id);
+    h.write_slice_i64(&d.walk_seconds_by_id);
+    h.write_slice_i64(&d.gathered_wood_by_id);
+    h.write_slice_i64(&d.climbed_cm_by_id);
+    h.write_slice_i64(&d.walk_kcal_by_id);
+    h.write_i64(d.groups_standing);
+    h.write_i64(d.loners);
+    h.write_i64(d.foundings);
+    h.write_i64(d.joinings);
+    h.write_i64(d.dissolutions);
+    h.write_slice_i64(&d.places_seen_by_id);
+    h.write_slice_i64(&d.loaded_walk_seconds_by_id);
+    h.write_slice_i64(&d.sites_known_by_id);
+    h.write_slice_i64(&d.sites_checked_by_id);
+    h.write_slice_i64(&d.fire_given_by_id);
+    h.write_slice_i64(&d.ties_by_id);
+    h.write_slice_i64(&d.companions_by_id);
+    h.write_slice_i64(&d.gift_kcal_given_by_id);
+    h.write_slice_i64(&d.gift_kcal_received_by_id);
+    h.write_slice_i64(&d.gift_wood_given_by_id);
+    h.write_slice_i64(&d.gift_wood_received_by_id);
+    h.write_slice_i64(&d.refusals_made_by_id);
+    h.write_slice_i64(&d.refusals_met_by_id);
+    h.write_i64(d.campfire_burned_wood);
+    h.write_i64(d.fire_lit_hours);
+    h.write_slice_i64(&d.store_kcal_by_id);
+    h.write_slice_i64(&d.store_target_by_id);
+    h.write_i64(d.crop_berries_kcal);
+    h.write_i64(d.crop_nuts_kcal);
+    h.write_i64(d.lost_berries_kcal);
+    h.write_i64(d.lost_nuts_kcal);
+    h.write_i64(d.overflow_berries_kcal);
+    h.write_i64(d.overflow_nuts_kcal);
+    h.write_i64(d.fish_grown_kcal);
+    h.write_i64(d.stored_kcal);
+    h.write_i64(d.store_spoiled_kcal);
+    h.write_i64(d.eaten.eaten_berries_kcal);
+    h.write_i64(d.eaten.eaten_nuts_kcal);
+    h.write_i64(d.eaten.eaten_store_kcal);
+    h.write_i64(d.eaten.eaten_fish_kcal);
+    h.write_i64(d.fire_dark_hours);
+    h.write_i64(d.logs_cut);
+    h.write_i64(d.axes_made);
+    h.write_i64(d.axes_made_for_sale);
+    h.write_i64(d.axes_sold);
+    h.write_i64(d.axes_worn_out);
+    h.write_i64(d.member_minutes);
+    h.write_i64(d.hut_whole_minutes);
+    h.write_i64(d.hut_sleep_minutes);
+    h.write_i64(d.huts_whole);
+    h.write_slice_i64(&d.cut_seconds_by_id);
+    h.write_slice_i64(&d.make_seconds_by_id);
+    h.write_slice_i64(&d.logs_cut_by_id);
+    h.write_slice_i64(&d.axes_made_by_id);
+    h.write_slice_i64(&d.axes_sold_by_id);
+    h.write_slice_i64(&d.axes_bought_by_id);
+    h.write_slice_i32(&d.craft_by_id);
+    h.write_slice_u32(&d.ideas_by_id);
+    h.write_slice_u32(&d.known_by_id);
+    h.write_slice_i64(&d.practiced_by_id);
+    h.write_slice_i64(&d.attempts_by_technique);
+    h.write_slice_i64(&d.breaks_by_technique);
+    h.write_slice_i64(&d.axes_made_by_technique);
+    h.write_slice_i32(&d.hut_logs_by_id);
+}
+
+fn hash_totals(h: &mut Fnv1a64, t: &ValleyTotals) {
+    h.write_i64(t.wake_ups);
+    h.write_i64(t.initial_kcal);
+    h.write_i64(t.regrown_kcal);
+    h.write_i64(t.fish_grown_kcal);
+    h.write_i64(t.lost_kcal);
+    h.write_i64(t.metabolized_kcal);
+    h.write_i64(t.gathered_kcal);
+    h.write_i64(t.spoiled_kcal);
+    h.write_i64(t.initial_wood);
+    h.write_i64(t.regrown_wood);
+    h.write_i64(t.gathered_wood);
+    h.write_i64(t.burned_wood);
+    h.write_i64(t.swapped_wood);
+    h.write_i64(t.swapped_kcal);
+    h.write_opt_i64(t.first_swap_minute.map(|m| m.0));
+    h.write_i64(t.fellen_wood);
+    h.write_i64(t.initial_logs);
+    h.write_i64(t.regrown_logs);
+    h.write_i64(t.logs_cut);
+    h.write_i64(t.rotted_logs);
+    h.write_i64(t.initial_stones);
+    h.write_i64(t.stones_worked);
+    h.write_i64(t.axe_wood);
+    h.write_u64(t.axes_made as u64);
+    h.write_i64(t.axes_worn_out);
+    h.write_i64(t.axe_sales);
+    h.write_i64(t.axe_sales_kcal);
+}
+
+/// Computes deterministic FNV-1a digests for `state.days`, `state.totals`, and the combined end state.
+pub fn valley_digest(state: &ValleyState) -> ValleyDigest {
+    let mut days_h = Fnv1a64::new();
+    days_h.write_u64(state.days.len() as u64);
+    for day in &state.days {
+        hash_day_summary(&mut days_h, day);
+    }
+    let days = days_h.finish();
+
+    let mut totals_h = Fnv1a64::new();
+    hash_totals(&mut totals_h, &state.totals);
+    let totals = totals_h.finish();
+
+    let mut combined_h = Fnv1a64::new();
+    combined_h.write_u64(days);
+    combined_h.write_u64(totals);
+    combined_h.write_i64(state.minute.0);
+    combined_h.write_u64(state.foragers.len() as u64);
+    for p in &state.foragers {
+        combined_h.write_bool(p.alive);
+        combined_h.write_i32(p.position.x.0);
+        combined_h.write_i32(p.position.y.0);
+        combined_h.write_i32(p.energy_kcal.0);
+        combined_h.write_i32(p.water_deficit_ml.0);
+        combined_h.write_i32(p.wood.0);
+        combined_h.write_i32(p.log);
+        combined_h.write_i32(p.stone);
+        combined_h.write_i64(store_kcal(&p.store));
+    }
+    ValleyDigest {
+        days,
+        totals,
+        combined: combined_h.finish(),
+    }
 }

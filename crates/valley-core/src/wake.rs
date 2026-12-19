@@ -717,7 +717,7 @@ fn exchange(state: &mut ValleyState, id: usize, minute: Minute, events: &mut Vec
             let mut t = other.trader_state();
             t.group_id = other.group_id;
             traders.push(t);
-            axe_actors.push(other.axe_actor(other_parents));
+            axe_actors.push(other.axe_actor_lite(other_parents));
             continue;
         }
         let point = position_at(
@@ -732,7 +732,7 @@ fn exchange(state: &mut ValleyState, id: usize, minute: Minute, events: &mut Vec
             t.alive = false;
             t.group_id = None;
             traders.push(t);
-            let mut a = other.axe_actor(other_parents);
+            let mut a = other.axe_actor_lite(other_parents);
             a.alive = false;
             a.group_id = None;
             axe_actors.push(a);
@@ -760,7 +760,7 @@ fn exchange(state: &mut ValleyState, id: usize, minute: Minute, events: &mut Vec
         t.energy_kcal = energy;
         t.alive = alive_now;
         traders.push(t);
-        let mut a = other.axe_actor(other_parents);
+        let mut a = other.axe_actor_lite(other_parents);
         a.position = point;
         a.energy_kcal = energy;
         a.alive = alive_now;

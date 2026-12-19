@@ -1,5 +1,9 @@
 //! Headless `tiny-skia` RGBA renderer piping raw frames directly to `ffmpeg` for `.mp4` output.
 
+pub mod renderer;
+
+pub use renderer::{RenderConfig, ValleyRenderer, render_valley_mp4};
+
 use std::fmt;
 use std::io::Write;
 use std::path::Path;
