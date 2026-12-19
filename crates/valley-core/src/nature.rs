@@ -417,6 +417,34 @@ pub fn draw_nature(
     };
     let b = correlated(bodies, bf);
     let t = correlated(traits, tf);
+    finish_nature(c, sex, b, t, age_milli)
+}
+
+/// Draws sex, body, and personality sequentially from one stream (matching TS newborn draws).
+pub fn draw_nature_shared(
+    c: &ValleyConfig,
+    draws: &mut NatureDraws,
+    bf: &[[i32; 3]; 3],
+    tf: &[[i32; 5]; 5],
+    age_milli: i32,
+) -> PersonNature {
+    let sex = if draws.int(2) == 0 {
+        Sex::Female
+    } else {
+        Sex::Male
+    };
+    let b = correlated(draws, bf);
+    let t = correlated(draws, tf);
+    finish_nature(c, sex, b, t, age_milli)
+}
+
+fn finish_nature(
+    c: &ValleyConfig,
+    sex: Sex,
+    b: [i32; 3],
+    t: [i32; 5],
+    age_milli: i32,
+) -> PersonNature {
     let (h_mean, w_mean, g_mean) = match sex {
         Sex::Female => (c.woman_height_cm.0, c.woman_weight_kg.0, c.woman_grip_kg.0),
         Sex::Male => (c.man_height_cm.0, c.man_weight_kg.0, c.man_grip_kg.0),

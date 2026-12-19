@@ -4,7 +4,21 @@
 //! structural bounds in O(entities) integer operations — intentionally NOT a duplicate
 //! full behavioural replay engine.
 
-use crate::units::{Cm, Kcal, Kg, Minute, Ml, PointCm};
+use crate::engine::{DeathCause, ValleyEvent, ValleyState};
+use crate::food::carried_kcal;
+use crate::growth::death_hazard;
+use crate::kin::are_kin_foragers;
+use crate::lifecycle::{age_of, body_age, fate_draws};
+use crate::nature::{derive_nature, nature_violations};
+use crate::nursing::milk_only;
+use crate::places::capacity_of;
+use crate::skills::{MakingCheck, skill_violations};
+use crate::stores::store_kcal;
+use crate::tasks::TaskKind;
+use crate::ties::tie_violations;
+use crate::units::{Cm, Kcal, Kg, MINUTES_PER_DAY, Minute, Ml, PointCm};
+use crate::view::PlaceKind;
+use crate::ways::way_violations;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InvariantKind {
@@ -13,7 +27,10 @@ pub enum InvariantKind {
     WaterConservation,
     FoodStockConservation,
     WoodStockConservation,
+    LogStockConservation,
+    StoneStockConservation,
     StructuralBounds,
+    GenerationConsistency,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,6 +281,425 @@ pub fn check_world_invariants(
 #[inline]
 const fn in_bounds(pos: PointCm, valley_size: Cm) -> bool {
     pos.x.0 >= 0 && pos.x.0 <= valley_size.0 && pos.y.0 >= 0 && pos.y.0 <= valley_size.0
+}
+
+/// Checks full O(entities) conservation accounts, structural bounds, and Stage C–F rules on `state`.
+/// Intentionally does NOT replay individual task choices (`replay.ts` is not ported).
+pub fn check_valley_invariants(state: &ValleyState) -> Result<(), Vec<InvariantViolation>> {
+    let mut violations = Vec::new();
+    let config = &state.config;
+
+    if state.minute < Minute::ZERO {
+        violations.push(InvariantViolation::new(
+            InvariantKind::MonotonicClock,
+            format!("negative clock minute: {}", state.minute),
+        ));
+    }
+
+    let food_on_places: i64 = state.food_stock.iter().map(|&v| i64::from(v)).sum();
+    let body_kcal: i64 = state
+        .foragers
+        .iter()
+        .map(|p| i64::from(p.energy_kcal.0))
+        .sum();
+    let carried_total_kcal: i64 = state
+        .foragers
+        .iter()
+        .map(|p| carried_kcal(&p.carried))
+        .sum();
+    let stored_total_kcal: i64 = state.foragers.iter().map(|p| store_kcal(&p.store)).sum();
+    let end_energy_total =
+        food_on_places + state.fish_kcal + body_kcal + carried_total_kcal + stored_total_kcal;
+    let energy_diff =
+        (state.totals.initial_kcal + state.totals.regrown_kcal + state.totals.fish_grown_kcal)
+            - (end_energy_total
+                + state.totals.metabolized_kcal
+                + state.totals.lost_kcal
+                + state.totals.spoiled_kcal);
+    if energy_diff != 0 {
+        violations.push(InvariantViolation::new(
+            InvariantKind::EnergyConservation,
+            format!("valley energy conservation discrepancy: {energy_diff} kcal"),
+        ));
+    }
+
+    let founder_count = config.founders.max(0) as i64;
+    let start_deficit_ml = founder_count * i64::from(config.initial_water_deficit_ml.0);
+    let lost_ml: i64 = state.foragers.iter().map(|p| p.water_lost_ml).sum();
+    let drunk_ml: i64 = state.foragers.iter().map(|p| p.water_drunk_ml).sum();
+    let end_deficit_ml: i64 = state
+        .foragers
+        .iter()
+        .map(|p| i64::from(p.water_deficit_ml.0))
+        .sum();
+    let water_diff = (start_deficit_ml + lost_ml) - (end_deficit_ml + drunk_ml);
+    if water_diff != 0 {
+        violations.push(InvariantViolation::new(
+            InvariantKind::WaterConservation,
+            format!("valley water conservation discrepancy: {water_diff} ml"),
+        ));
+    }
+
+    let place_wood: i64 = state.wood_stock.iter().map(|&v| i64::from(v)).sum();
+    let person_wood: i64 = state.foragers.iter().map(|p| i64::from(p.wood.0)).sum();
+    let fire_wood: i64 = state.groups.iter().map(|g| i64::from(g.fire_wood.0)).sum();
+    let wood_diff = (state.totals.initial_wood
+        + state.totals.regrown_wood
+        + state.totals.fellen_wood)
+        - (place_wood + person_wood + fire_wood + state.totals.burned_wood + state.totals.axe_wood);
+    if wood_diff != 0 {
+        violations.push(InvariantViolation::new(
+            InvariantKind::WoodStockConservation,
+            format!("valley wood conservation discrepancy: {wood_diff} kg"),
+        ));
+    }
+
+    let place_logs: i64 = state.log_stock.iter().map(|&v| i64::from(v)).sum();
+    let person_logs: i64 = state.foragers.iter().map(|p| i64::from(p.log)).sum();
+    let hut_logs: i64 = state.huts.iter().map(|h| i64::from(h.logs)).sum();
+    let log_diff = (state.totals.initial_logs + state.totals.regrown_logs)
+        - (place_logs + person_logs + hut_logs + state.totals.rotted_logs);
+    if log_diff != 0 {
+        violations.push(InvariantViolation::new(
+            InvariantKind::LogStockConservation,
+            format!("valley log conservation discrepancy: {log_diff}"),
+        ));
+    }
+
+    let place_stones: i64 = state.stone_stock.iter().map(|&v| i64::from(v)).sum();
+    let person_stones: i64 = state.foragers.iter().map(|p| i64::from(p.stone)).sum();
+    let stone_diff =
+        state.totals.initial_stones - (place_stones + person_stones + state.totals.stones_worked);
+    if stone_diff != 0 {
+        violations.push(InvariantViolation::new(
+            InvariantKind::StoneStockConservation,
+            format!("valley stone conservation discrepancy: {stone_diff}"),
+        ));
+    }
+
+    for person in &state.foragers {
+        if !in_bounds(person.position, config.valley_size_cm) {
+            violations.push(InvariantViolation::new(
+                InvariantKind::StructuralBounds,
+                format!(
+                    "person {} out of valley bounds: {:?}",
+                    person.id, person.position
+                ),
+            ));
+        }
+        if person.water_deficit_ml < Ml::ZERO {
+            violations.push(InvariantViolation::new(
+                InvariantKind::StructuralBounds,
+                format!(
+                    "person {} negative water deficit {}",
+                    person.id, person.water_deficit_ml
+                ),
+            ));
+        }
+        if person.wood < Kg::ZERO || person.log < 0 || person.stone < 0 {
+            violations.push(InvariantViolation::new(
+                InvariantKind::StructuralBounds,
+                format!("person {} negative carried material", person.id),
+            ));
+        }
+        if person.alive {
+            if person.energy_kcal <= Kcal::ZERO
+                || person.energy_kcal > person.nature.reserve_max_kcal
+            {
+                violations.push(InvariantViolation::new(
+                    InvariantKind::StructuralBounds,
+                    format!(
+                        "living person {} energy {} outside 1..={}",
+                        person.id, person.energy_kcal, person.nature.reserve_max_kcal
+                    ),
+                ));
+            }
+            if person.water_deficit_ml >= person.nature.thirst_thresholds.fatal {
+                violations.push(InvariantViolation::new(
+                    InvariantKind::StructuralBounds,
+                    format!(
+                        "living person {} water deficit {} reached fatal {}",
+                        person.id, person.water_deficit_ml, person.nature.thirst_thresholds.fatal
+                    ),
+                ));
+            }
+            let expected_age = body_age(config, person.birth_minute, person.nature_minute);
+            let mut draw = person.nature.body_draw();
+            draw.age_milli = expected_age;
+            draw.pregnant = person.pregnancy.is_some();
+            if person.nature != derive_nature(config, &draw) {
+                violations.push(InvariantViolation::new(
+                    InvariantKind::GenerationConsistency,
+                    format!("person {} grown body differs", person.id),
+                ));
+            }
+        }
+        for err in nature_violations(config, &person.nature) {
+            violations.push(InvariantViolation::new(
+                InvariantKind::StructuralBounds,
+                format!("person {}: {err}", person.id),
+            ));
+        }
+        let ss = person.skill_state();
+        let making = person.making.map(|m| MakingCheck {
+            technique: m.technique,
+            worked: m.worked,
+            needed: m.needed,
+            break_at: m.break_at,
+            practice: m.practice,
+        });
+        for err in skill_violations(
+            config,
+            &ss,
+            making,
+            person.axe.map(|a| a.technique),
+            person.spare_axe.map(|a| a.technique),
+        ) {
+            violations.push(InvariantViolation::new(
+                InvariantKind::StructuralBounds,
+                err,
+            ));
+        }
+        for err in way_violations(
+            &state.nav,
+            config,
+            &person.memory.knowledge,
+            &person.ways.ways,
+            None,
+        ) {
+            violations.push(InvariantViolation::new(
+                InvariantKind::StructuralBounds,
+                err,
+            ));
+        }
+    }
+
+    let tie_people = state.tie_people();
+    for err in tie_violations(config, &tie_people, state.minute) {
+        violations.push(InvariantViolation::new(
+            InvariantKind::StructuralBounds,
+            err,
+        ));
+    }
+
+    for id in 0..state.layout.places.count {
+        let pos = PointCm::new(Cm(state.layout.places.x[id]), Cm(state.layout.places.y[id]));
+        if !in_bounds(pos, config.valley_size_cm) {
+            violations.push(InvariantViolation::new(
+                InvariantKind::StructuralBounds,
+                format!("place {id} out of valley bounds"),
+            ));
+        }
+        let kind = state.layout.places.kind[id];
+        if matches!(kind, PlaceKind::BerryThicket | PlaceKind::HazelThicket) {
+            let cap = capacity_of(config, kind);
+            if state.food_stock[id] < 0 || state.food_stock[id] > cap {
+                violations.push(InvariantViolation::new(
+                    InvariantKind::StructuralBounds,
+                    format!(
+                        "place {id} food stock {} outside 0..={cap}",
+                        state.food_stock[id]
+                    ),
+                ));
+            }
+        }
+        if state.wood_stock[id] < 0 || state.log_stock[id] < 0 || state.stone_stock[id] < 0 {
+            violations.push(InvariantViolation::new(
+                InvariantKind::StructuralBounds,
+                format!("place {id} negative stock"),
+            ));
+        }
+    }
+
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
+/// Checks valley conservation/structural invariants plus Life 19 interval event checks between
+/// `before` and `after` (without duplicating behavioural task replay).
+pub fn check_interval_invariants(
+    before: &ValleyState,
+    after: &ValleyState,
+) -> Result<(), Vec<InvariantViolation>> {
+    let mut violations = check_valley_invariants(after).err().unwrap_or_default();
+    if after.minute < before.minute {
+        violations.push(InvariantViolation::new(
+            InvariantKind::MonotonicClock,
+            format!(
+                "interval clock moved backwards: {} -> {}",
+                before.minute, after.minute
+            ),
+        ));
+    }
+
+    let config = &after.config;
+    for event in &after.last_interval {
+        match event {
+            ValleyEvent::Fed(fed) => {
+                let child = after.foragers.get(fed.forager_id);
+                if fed.kcal < Kcal::ZERO
+                    || fed.water_ml < Ml::ZERO
+                    || child.is_none_or(|c| c.mother_id != Some(fed.mother_id))
+                    || fed.forager_id == fed.mother_id
+                {
+                    violations.push(InvariantViolation::new(
+                        InvariantKind::GenerationConsistency,
+                        format!(
+                            "impossible feed: child {} mother {} kcal {} ml {}",
+                            fed.forager_id, fed.mother_id, fed.kcal, fed.water_ml
+                        ),
+                    ));
+                }
+            }
+            ValleyEvent::TaskEnd(end) => {
+                if let Some(person) = after.foragers.get(end.forager_id)
+                    && milk_only(config, person, end.minute)
+                    && end.ate_kcal.unwrap_or(0) > 0
+                {
+                    violations.push(InvariantViolation::new(
+                        InvariantKind::GenerationConsistency,
+                        format!(
+                            "a baby on milk ate: person {} ate {}",
+                            end.forager_id,
+                            end.ate_kcal.unwrap_or(0)
+                        ),
+                    ));
+                }
+            }
+            ValleyEvent::TaskStart(start) => {
+                if let Some(person) = after.foragers.get(start.forager_id) {
+                    if start.task.kind == TaskKind::Carried {
+                        let ok = start.task.carrier_id.is_some_and(|cid| {
+                            after.last_interval.iter().any(|ev| {
+                                matches!(
+                                    ev,
+                                    ValleyEvent::TaskStart(w)
+                                        if w.forager_id == cid
+                                            && w.task.kind == TaskKind::Walk
+                                            && w.task.route_id == start.task.route_id
+                                            && Some(w.task.start_minute)
+                                                == start.task.walk_start_minute
+                                            && w.task.carried_ids.contains(&start.forager_id)
+                                )
+                            })
+                        });
+                        if !ok {
+                            violations.push(InvariantViolation::new(
+                                InvariantKind::GenerationConsistency,
+                                format!(
+                                    "carried away from their carrier's walk: person {}",
+                                    start.forager_id
+                                ),
+                            ));
+                        }
+                    }
+                    if matches!(
+                        start.task.kind,
+                        TaskKind::Pick
+                            | TaskKind::Nuts
+                            | TaskKind::Fish
+                            | TaskKind::Gather
+                            | TaskKind::Cut
+                            | TaskKind::Store
+                    ) && let Some(range) = person.nature.range_cm
+                    {
+                        let r = i64::from(range.0);
+                        let dx = i64::from(start.position.x.0) - i64::from(person.hearth.x.0);
+                        let dy = i64::from(start.position.y.0) - i64::from(person.hearth.y.0);
+                        if dx * dx + dy * dy > r * r {
+                            violations.push(InvariantViolation::new(
+                                InvariantKind::GenerationConsistency,
+                                format!("worked beyond their range: person {}", start.forager_id),
+                            ));
+                        }
+                    }
+                }
+            }
+            ValleyEvent::Paired(paired) => {
+                if let (Some(a), Some(b)) = (
+                    after.foragers.get(paired.forager_id),
+                    after.foragers.get(paired.other_id),
+                ) && are_kin_foragers(&after.foragers, a, b)
+                {
+                    violations.push(InvariantViolation::new(
+                        InvariantKind::GenerationConsistency,
+                        format!(
+                            "impossible pairing of kin: {} and {}",
+                            paired.forager_id, paired.other_id
+                        ),
+                    ));
+                }
+            }
+            ValleyEvent::Born(born) => {
+                let was_pregnant = before
+                    .foragers
+                    .get(born.mother_id)
+                    .is_some_and(|m| m.pregnancy.is_some());
+                let conceived_in_interval = after.last_interval.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        ValleyEvent::Conceived(c)
+                            if c.forager_id == born.mother_id && c.minute < born.minute
+                    )
+                });
+                if !was_pregnant && !conceived_in_interval {
+                    violations.push(InvariantViolation::new(
+                        InvariantKind::GenerationConsistency,
+                        format!("birth with no pregnancy: mother {}", born.mother_id),
+                    ));
+                }
+            }
+            ValleyEvent::Conceived(conceived) => {
+                let blocked_by_nursing = after.foragers.iter().any(|child| {
+                    child.mother_id == Some(conceived.forager_id)
+                        && child.birth_minute < conceived.minute
+                        && age_of(config, child, conceived.minute) < config.amenorrhea_milli_years
+                        && (child.birth_minute.0 > conceived.minute.0 - MINUTES_PER_DAY
+                            || (child.last_fed_minute >= 0
+                                && child.last_fed_minute > conceived.minute.0 - MINUTES_PER_DAY))
+                });
+                if blocked_by_nursing {
+                    violations.push(InvariantViolation::new(
+                        InvariantKind::GenerationConsistency,
+                        format!(
+                            "impossible conception while nursing: person {}",
+                            conceived.forager_id
+                        ),
+                    ));
+                }
+            }
+            ValleyEvent::Death(death) if death.cause == DeathCause::Illness => {
+                let draws = fate_draws(config, &after.foragers, death.minute);
+                let expected = draws.get(&death.forager_id).copied();
+                let hazard = after
+                    .foragers
+                    .get(death.forager_id)
+                    .map(|p| death_hazard(config, age_of(config, p, death.minute)));
+                let valid = expected.is_some()
+                    && death.draw == expected
+                    && hazard.is_some_and(|h| (expected.unwrap() as i64) < i64::from(h));
+                if !valid {
+                    violations.push(InvariantViolation::new(
+                        InvariantKind::GenerationConsistency,
+                        format!(
+                            "Wrong death minute or cause for person {}",
+                            death.forager_id
+                        ),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
 }
 
 #[cfg(test)]

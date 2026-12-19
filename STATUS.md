@@ -1,4 +1,4 @@
-# Status: Native Rust Migration (Phase 1 + Stages A–E Complete)
+# Status: Native Rust Migration (Phase 1 + Stages A–F Complete)
 
 ## Phase 1 Summary
 
@@ -60,9 +60,10 @@ Port Life 19 bottom-up in strict dependency order, keeping `cargo fmt --check`, 
 - [x] `huts.ts` + `fire.ts` + `work.ts` -> `huts.rs`, `fire.rs`, `work.rs`: hut log laying, abandonment on hearth move, parental shelter inheritance, staggered midnight weathering, shared group campfires (`burn_fires`/`feed_fire`/`night_hours_left`/`feed_amount`), personal fire tending (`tend_fire`), and warmth/sleep costs (reusing `tasks::{Warmth, sleep_cost_of}` and `trade::{night_hours, wood_matters, wood_target}`).
 - [x] `ties.ts` + `trade.ts` + `social.ts` -> `ties.rs`, `trade.rs`, `social.rs`: deterministic `BTreeMap` ties evicted by least familiarity (lowest ID on ties) with signed fading remainders, standing time together, goodwill/kin-weighted gifts and refusals, daily ask limits, mutual pairing, `tie_violations`, bilateral wood-for-food barter and quotes (`swap`/`pair_terms`/`trade_partners`), and hearth rings (`geometry::ring_offset`), group formation, joining, and dissolution returning fire wood to a sole survivor.
 
-### Stage F — Generations, Decisions & Engine Loop
-17. `kin.ts` + `nursing.ts` + `lifecycle.ts` -> `kin.rs`, `nursing.rs`, `lifecycle.rs`: relatedness, carrying/nursing, Siler mortality, pairing, conception, birth.
-18. `forager.ts` + `wake.ts` + `world.ts` + `engine.ts` -> `forager.rs`, `wake.rs`, `world.rs`, `engine.rs`: complete `&LocalView` priority rules, wake-up settlement, daily/hourly world ticks, `step_valley` / `advance_valley` / `run_valley`.
+### Stage F — Generations, Decisions & Engine Loop (Complete on `port-life19-stage-f`)
+- [x] `kin.ts` + `nursing.ts` + `lifecycle.ts` -> `kin.rs`, `nursing.rs`, `lifecycle.rs`: relatedness/closeness, living parents/children at home, fire warmth sharing, carrier selection & carrying, nursing milk/water transfers, person creation, Siler mortality draws, conception, pregnancy, growth, and birth (adding `nature::draw_nature_shared` for single-stream newborn draws).
+- [x] `forager.ts` + `wake.ts` + `world.ts` + `engine.ts` -> `forager.rs`, `wake.rs`, `world.rs`, `engine.rs`: complete pure `&ForagerView` priority rules (exact `i128` rational scoring, private fields, never accepting `&ValleyState`), wake-up settlement reusing Stage A–E adapters, loop-local `KnowledgeCache` reuse (`7.2x` release speedup on 30-day canonical run), hourly/midnight world ticks, `measure_task` (`summary.ts`), `create_valley`/`clone_valley`/`release_routes`/`step_valley`/`advance_valley`/`run_valley`/`run_valley_days`/`last_event_of`, and extended `invariants.rs` conservation/generation checks (`LogStockConservation`, `StoneStockConservation`, `GenerationConsistency`, `check_valley_invariants`, `check_interval_invariants`; `replay.ts` intentionally not ported).
+- [x] Integration tests in `crates/valley-core/tests/generations.rs` and `crates/valley-core/tests/engine.rs` covering generations, interval partitioning, in-place stepping, route release, 8 vs. 365 `days_per_year` body parity, 30-day 8-founder survival with exact conservation, stores, campfires, group founding/dissolution, and bilateral swaps (plus `apply_tie_person` energy conservation fix caught by `check_valley_invariants`).
 
 ### Stage G — Parity Verification & Native Video Observer
 19. Port `fingerprintRuns.ts` scenarios into integration tests comparing RNG/trajectory behavior and conservation invariants across all canonical seeds & `days_per_year` settings.
