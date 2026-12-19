@@ -1,4 +1,4 @@
-# Status: Native Rust Migration (Phase 1 + Stages A–C Complete)
+# Status: Native Rust Migration (Phase 1 + Stages A–D Complete)
 
 ## Phase 1 Summary
 
@@ -50,9 +50,9 @@ Port Life 19 bottom-up in strict dependency order, keeping `cargo fmt --check`, 
 - [x] `growth.ts` + `nature.ts` -> `growth.rs`, `nature.rs`: age growth/metabolism/walk/work/range/mortality curves (`age_milli`, `age_years`, `at_age_pm`, `at_age_cm`, `range_at`, `age_factors`, `growing`, `day_need`, `death_hazard`), bounded integer normals (`NatureDraws`), integer Cholesky correlations reusing `config::integer_cholesky_matrix`, `derive_nature`, `draw_nature`, `person_config`, `nature_violations`, `nature_config_errors`, and `i128` `founder_metrics`, plus `draw_talents` and `draw_natures` wired into `layout.rs` (verified against `life13-founders.json` vectors).
 - [x] `body.ts` + `tasks.ts` -> `body.rs`, `tasks.rs`: closed-form `energy_at`, `water_at`, `first_threshold_minute`, `water_thresholds`, `new_hydration`, `TaskKind`/`Warmth`/`ActionReason`/`TaskRecord`/`Load`, `sleep_cost_of`, `food_kg`, `load_of`, `load_kg`, `speed_for_load`, `task_rates`, `start_task`, and pure-integer `position_along` / `position_at`.
 
-### Stage D — Spatial Knowledge, Pathfinding & Ways
-11. `perception.ts` + `bankSearch.ts` -> `perception.rs`, `bank_search.rs`: triangle knowledge bitset, chunk pieces, resurvey rule.
-12. `routes.ts` + `ways.ts` -> `routes.rs`, `ways.rs`: triangle-corridor A*, funnel path smoothing, slope segments, LRU `Ways` cache.
+### Stage D — Spatial Knowledge, Pathfinding & Ways (Complete on `port-life19-stage-d`)
+- [x] `perception.ts` + `bankSearch.ts` -> `perception.rs`, `bank_search.rs`: triangle knowledge bitset (`Knowledge` with `Arc` copy-on-write on `PersonMemory`), chunk completion flags, survey/resurvey rule (`survey_due`/`survey_violation`), `PeopleIndex`/`locate_people`/`reindex_people`, exact integer `chunks_of_route` and `schedule_arrivals`, copy-on-write `BankMemorySet` with incremental `known_bodies`, KD-tree `BankIndex`, branch-and-bound `nearest_banks` with `BankQueryCache`, and 32x32 `BodyGrid` distance/minute bounds.
+- [x] `routes.ts` + `ways.ts` -> `routes.rs`, `ways.rs`: `NavMap` (`build_nav`/`nav_from_layout`, shore half-edge `access_banks`), pure-integer half-cm A* corridor search (`corridor_of`/`piece_chain` with admissible/consistent `CellHeap` scaling), exact rational segment distance comparisons (`mul_u128_wide`), Mononen `funnel` smoothing, clamped integer `cut_path`, slope-weighted timing/energy (`WalkEnergyRates`), `Route::to_body_route`/`Route::to_route_path`/`position_along`/`position_along_units` integration with `body.rs` and `tasks.rs`, incremental `Components`/`Pieces`/`KnowledgeCache` carry-forward, `nearest_frontier`, LRU `WayMemory` (`find_walk`/`remember_walk`/recheck rule), and `way_violations` checker.
 
 ### Stage E — Survival Economy, Tools, Shelter & Social Structure
 13. `food.ts` + `stores.ts` -> `food.rs`, `stores.rs`: FIFO `FoodLot` spoilage, family nut store targets.

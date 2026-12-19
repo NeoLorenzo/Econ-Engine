@@ -3,6 +3,7 @@
 #![deny(clippy::disallowed_types)]
 #![deny(clippy::disallowed_methods)]
 
+pub mod bank_search;
 pub mod banks;
 pub mod body;
 pub mod calendar;
@@ -15,10 +16,13 @@ pub mod invariants;
 pub mod layout;
 pub mod mesh;
 pub mod nature;
+pub mod perception;
 pub mod places;
 pub mod rng;
+pub mod routes;
 pub mod tasks;
 pub mod terrain;
 pub mod units;
 pub mod view;
 pub mod water;
+pub mod ways;
